@@ -4,8 +4,8 @@ Memtis PEBS-driven tiered-memory baseline on Linux `v5.15.19`, evaluated in both
 
 ## Contents
 
-- `setup_memtis.sh` — Checks out `v5.15.19` in `./linux`, applies `memtis.patch` + `memtis-mig-stats.patch`, sets `CONFIG_LOCALVERSION="-Memtis"`, and compiles the kernel.
-- `setup_memtis-prefetch.sh` — Applies `memtis.patch`, `memtis-prefetch.patch`, and `memtis-mig-stats.patch`, sets `CONFIG_LOCALVERSION="-Memtis-Prefetch"`, and compiles the prefetch-enabled kernel.
+- `compile.sh` — Checks out `v5.15.19` in `./linux`, applies `memtis.patch` + `memtis-mig-stats.patch`, sets `CONFIG_LOCALVERSION="-Memtis"`, and compiles the kernel.
+- `compile-prefetch.sh` — Applies `memtis.patch`, `memtis-prefetch.patch`, and `memtis-mig-stats.patch`, sets `CONFIG_LOCALVERSION="-Memtis-Prefetch"`, and compiles the prefetch-enabled kernel.
 - `memtis.patch` — Upstream Memtis (HTMM) kernel patch (`EXTRAVERSION = -htmm`).
 - `memtis-mig-stats.patch` — Adds migration wait/copy latency vmstat counters (`MIG_WAIT_*`, `MIG_COPY_NS`).
 - `memtis-prefetch.patch` — Adds `/sys/kernel/mm/page_prefetch/` migration prefetching.

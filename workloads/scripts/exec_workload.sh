@@ -5,59 +5,58 @@
 # given workload target alias directly without benchmark setup delays.
 # Usage: ./exec_workload.sh [TARGET_ALIAS] [DATASET: kron | urand | twitter | web | road]
 # -------------------------------------------------------------------
-set -e
+
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 WORKLOAD_DIR="${ROOT_DIR}/workloads"
 
-# Centralized CPU layout (workload cores, daemon cores, derived masks)
+source "${SCRIPT_DIR}/common.sh"
 source "${SCRIPT_DIR}/cpu_config.sh"
+
 export WORKLOAD_CORES
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-${WORKLOAD_CORES}}"
 export OMP_PROC_BIND="${OMP_PROC_BIND:-true}"
 export OMP_PLACES="${OMP_PLACES:-cores}"
 
-# Graph Datasets Directory
+# Graph datasets & GAPBS execution parameters
 GAPBS_DIR="${WORKLOAD_DIR}/gapbs"
 GAPBS_GRAPH_DIR="${GAPBS_DIR}/benchmark/graphs"
+GAPBS_BC_NUM_TRIALS="${GAPBS_BC_NUM_TRIALS:-3}"
+GAPBS_BC_URAND_NUM_TRIALS="${GAPBS_BC_URAND_NUM_TRIALS:-3}"
+GAPBS_TC_NUM_TRIALS="${GAPBS_TC_NUM_TRIALS:-1}"
+GAPBS_PR_NUM_TRIALS="${GAPBS_PR_NUM_TRIALS:-3}"
+GAPBS_BFS_NUM_TRIALS="${GAPBS_BFS_NUM_TRIALS:-16}"
+GAPBS_SSSP_NUM_TRIALS="${GAPBS_SSSP_NUM_TRIALS:-16}"
+GAPBS_CC_NUM_TRIALS="${GAPBS_CC_NUM_TRIALS:-16}"
+GAPBS_PR_ITERS="${GAPBS_PR_ITERS:-100}"
+GAPBS_PR_TOL="${GAPBS_PR_TOL:-1e-7}"
+GAPBS_BC_ITERS="${GAPBS_BC_ITERS:-4}"
 
-# Configurable GAPBS execution parameters
-export GAPBS_BC_NUM_TRIALS="${GAPBS_BC_NUM_TRIALS:-3}"
-export GAPBS_BC_URAND_NUM_TRIALS="${GAPBS_BC_URAND_NUM_TRIALS:-3}"
-export GAPBS_TC_NUM_TRIALS="${GAPBS_TC_NUM_TRIALS:-1}"
-export GAPBS_PR_NUM_TRIALS="${GAPBS_PR_NUM_TRIALS:-3}"
-export GAPBS_BFS_NUM_TRIALS="${GAPBS_BFS_NUM_TRIALS:-16}"
-export GAPBS_SSSP_NUM_TRIALS="${GAPBS_SSSP_NUM_TRIALS:-16}"
-export GAPBS_CC_NUM_TRIALS="${GAPBS_CC_NUM_TRIALS:-16}"
+# Redis execution parameters (~20 GiB peak server RSS)
+REDIS_KEYS="${REDIS_KEYS:-2060000}"
+REDIS_REQUESTS="${REDIS_REQUESTS:-15000000}"
+REDIS_DATA_SIZE="${REDIS_DATA_SIZE:-8192}"
+REDIS_CLIENTS="${REDIS_CLIENTS:-50}"
+REDIS_THREADS="${REDIS_THREADS:-4}"
+REDIS_TESTS="${REDIS_TESTS:-set,get}"
+REDIS_EXTRA_ARGS="${REDIS_EXTRA_ARGS:-}"
 
-export GAPBS_PR_ITERS="${GAPBS_PR_ITERS:-100}"
-export GAPBS_PR_TOL="${GAPBS_PR_TOL:-1e-7}"
-export GAPBS_BC_ITERS="${GAPBS_BC_ITERS:-4}"
-export GAPBS_EXTRA_ARGS="${GAPBS_EXTRA_ARGS:-}"
+# SPEC CPU 2026 execution parameters
+SPEC2026_DIR="${SPEC2026_DIR:-${WORKLOAD_DIR}/spec2026}"
+SPEC_CONFIG="${SPEC_CONFIG:-${WORKLOAD_DIR}/scripts/gcc-linux-x86.cfg}"
+SPEC_COPIES="${SPEC_COPIES:-${WORKLOAD_CORES}}"
+SPEC_THREADS="${SPEC_THREADS:-${WORKLOAD_CORES}}"
+SPEC_EXTRA_ARGS="${SPEC_EXTRA_ARGS:-}"
 
-# Configurable Redis execution parameters
-export REDIS_KEYS="${REDIS_KEYS:-4300000}"
-export REDIS_REQUESTS="${REDIS_REQUESTS:-35000000}"
-export REDIS_DATA_SIZE="${REDIS_DATA_SIZE:-8192}"
-export REDIS_CLIENTS="${REDIS_CLIENTS:-50}"
-export REDIS_THREADS="${REDIS_THREADS:-4}"
-export REDIS_TESTS="${REDIS_TESTS:-set,get}"
-export REDIS_EXTRA_ARGS="${REDIS_EXTRA_ARGS:-}"
-
-# Configurable SPEC CPU 2026 execution parameters
-export SPEC2026_DIR="${SPEC2026_DIR:-${WORKLOAD_DIR}/spec2026}"
-export SPEC_CONFIG="${SPEC_CONFIG:-${WORKLOAD_DIR}/scripts/gcc-linux-x86.cfg}"
-export SPEC_COPIES="${SPEC_COPIES:-${WORKLOAD_CORES}}"
-export SPEC_THREADS="${SPEC_THREADS:-${WORKLOAD_CORES}}"
-export SPEC_EXTRA_ARGS="${SPEC_EXTRA_ARGS:-}"
-
-# Silo runtime in seconds (default 180s = 3-min)
-export SILO_RUNTIME="${SILO_RUNTIME:-180}"
-export SILO_TPCC_RUNTIME="${SILO_TPCC_RUNTIME:-180}"
-export SILO_YCSB_RUNTIME="${SILO_YCSB_RUNTIME:-600}"
-export SILO_BID_RUNTIME="${SILO_BID_RUNTIME:-20}"
-
+# Silo runtime & scale parameters (TPCC/YCSB sized for ~20 GiB peak RSS)
+SILO_RUNTIME="${SILO_RUNTIME:-180}"
+SILO_TPCC_SCALE_FACTOR="${SILO_TPCC_SCALE_FACTOR:-50}"
+SILO_TPCC_RUNTIME="${SILO_TPCC_RUNTIME:-25}"
+SILO_YCSB_SCALE_FACTOR="${SILO_YCSB_SCALE_FACTOR:-120000}"
+SILO_YCSB_RUNTIME="${SILO_YCSB_RUNTIME:-60}"
+SILO_BID_RUNTIME="${SILO_BID_RUNTIME:-20}"
 
 show_help() {
     echo "=========================================================================================="
@@ -134,92 +133,44 @@ show_help() {
 resolve_target_exe() {
     local t="$1"
     case "$t" in
-        stream)         echo "stream" ;;
-        stream_copy)    echo "stream_copy" ;;
-        gapbs_pr)       echo "pr" ;;
-        gapbs_tc)       echo "tc" ;;
-        gapbs_bfs)      echo "bfs" ;;
-        gapbs_bc)       echo "bc" ;;
-        gapbs_cc)       echo "cc" ;;
-        gapbs_sssp)     echo "sssp" ;;
-        silo_*)         echo "dbtest" ;;
-        redis)          echo "redis-server" ;;
-        xsbench)        echo "XSBench" ;;
+        gapbs_*)            echo "${t#gapbs_}" ;;
+        silo_*)             echo "dbtest" ;;
+        redis)              echo "redis-server" ;;
+        xsbench)            echo "XSBench" ;;
         spec2026_*)
-            local bname="${t#spec2026_}"
-            local exe_file
-            exe_file=$(ls "${SPEC2026_DIR}/benchspec/CPU/${bname}/exe/"*_base.* 2>/dev/null | grep -vE '(_compare_|stats_|testrunner_)' | head -n 1 || true)
-            if [ -n "${exe_file}" ]; then
-                basename "${exe_file}"
+            local bname="${t#spec2026_}" f base
+            for f in "${SPEC2026_DIR}/benchspec/CPU/${bname}/exe/"*_base.*; do
+                [ -f "$f" ] || continue
+                base="${f##*/}"
+                [[ "$base" =~ (_compare_|stats_|testrunner_) ]] && continue
+                echo "$base"
+                return 0
+            done
+            local exename
+            exename=$(awk -F"'" '/^\$exename[[:space:]]*=/ {print $2; exit}' "${SPEC2026_DIR}/benchspec/CPU/${bname}/Spec/object.pm" 2>/dev/null || true)
+            if [ -n "${exename}" ]; then
+                echo "${exename}_base.mytest"
             else
-                local exename
-                exename=$(awk -F"'" '/^\$exename[[:space:]]*=/ {print $2; exit}' "${SPEC2026_DIR}/benchspec/CPU/${bname}/Spec/object.pm" 2>/dev/null || true)
-                [ -n "${exename}" ] && echo "${exename}_base.mytest" || echo "runcpu"
+                echo "runcpu"
             fi
             ;;
-        *)              echo "" ;;
+        *) echo "" ;;
     esac
 }
 
-MODE="RUN"
-PARSED_OPTS=()
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --get-cmd)
-            MODE="GET_CMD"
-            shift
-            ;;
-        --get-preload-cmd)
-            MODE="GET_PRELOAD"
-            shift
-            ;;
-        --get-target-exe)
-            MODE="GET_TARGET_EXE"
-            shift
-            ;;
-        *)
-            PARSED_OPTS+=("$1")
-            shift
-            ;;
-    esac
-done
-set -- "${PARSED_OPTS[@]}"
-
-if [ -z "$1" ] || [ "$1" == "-h" ] || [ "$1" == "--help" ]; then
-    show_help
-fi
-
-TARGET="$1"
-DATASET_INPUT="${2:-kron}"
-
-# Decompose composite GAPBS benchmark alias once (e.g. gapbs_bc_kron -> gapbs_bc kron)
-if [[ "$TARGET" =~ ^(gapbs_[a-z]+)_(kron|urand|twitter|web|road)$ ]]; then
-    [ -z "$2" ] && DATASET_INPUT="${BASH_REMATCH[2]}"
-    TARGET="${BASH_REMATCH[1]}"
-fi
-
-if [ "$MODE" == "GET_TARGET_EXE" ]; then
-    resolve_target_exe "$TARGET"
-    exit 0
-fi
-
 resolve_graph_file() {
-    local t="$1"
-    local ds="$2"
-    local gname="${ds}.sg"
-    if [ "$t" == "gapbs_sssp" ]; then
-        gname="${ds}.wsg"
-    elif [ "$t" == "gapbs_tc" ]; then
-        gname="${ds}U.sg"
-    fi
+    local t="$1" ds="$2" gname
+    case "$t" in
+        gapbs_sssp) gname="${ds}.wsg" ;;
+        gapbs_tc)   gname="${ds}U.sg" ;;
+        *)          gname="${ds}.sg" ;;
+    esac
 
     local target_path="${GAPBS_GRAPH_DIR}/${gname}"
     if [ ! -e "${target_path}" ] && [ -e "${GAPBS_DIR}/${gname}" ]; then
         target_path="${GAPBS_DIR}/${gname}"
     fi
 
-    # Follow symbolic links so vmtouch and GAPBS get the canonical path
     if [ -e "${target_path}" ]; then
         realpath "${target_path}" 2>/dev/null || echo "${target_path}"
     else
@@ -228,119 +179,98 @@ resolve_graph_file() {
 }
 
 resolve_preload_cmd() {
-    local t="$1"
-    local ds="$2"
-    local pcmd=""
-
+    local t="$1" ds="$2"
     if [[ "$t" == gapbs_* ]]; then
-        local gfile=$(resolve_graph_file "$t" "$ds")
-        pcmd="numactl --membind 1 vmtouch -f -t -m 64G ${gfile}"
+        echo "numactl --membind 1 vmtouch -f -t -m 64G $(resolve_graph_file "$t" "$ds")"
     fi
-
-    echo "$pcmd"
 }
 
 check_spec2026() {
     if [ ! -d "${SPEC2026_DIR}" ]; then
-        echo "==========================================================================================" >&2
-        echo " [WARNING] SPEC CPU 2026 directory not found: ${SPEC2026_DIR}" >&2
-        echo " SPEC CPU 2026 is a proprietary licensed benchmark suite and cannot be distributed" >&2
-        echo " or installed automatically with this repository." >&2
-        echo "" >&2
-        echo " You must obtain SPEC CPU 2026 manually from https://www.spec.org/cpu2026/" >&2
-        echo " and install/place it into:" >&2
-        echo "   ${SPEC2026_DIR}" >&2
-        echo "==========================================================================================" >&2
+        cat >&2 <<EOF
+==========================================================================================
+ [WARNING] SPEC CPU 2026 directory not found: ${SPEC2026_DIR}
+ SPEC CPU 2026 is a proprietary licensed benchmark suite and cannot be distributed
+ or installed automatically with this repository.
+
+ Place your SPEC CPU 2026 installation at: ${SPEC2026_DIR}
+==========================================================================================
+EOF
         exit 1
     fi
     if [ ! -f "${SPEC2026_DIR}/shrc" ] || [ ! -f "${SPEC2026_DIR}/bin/harness/runcpu" ]; then
-        echo "==========================================================================================" >&2
-        echo " [WARNING] SPEC CPU 2026 installation incomplete in: ${SPEC2026_DIR}" >&2
-        echo " Please run './install.sh' inside ${SPEC2026_DIR} to build and install SPEC tools." >&2
-        echo "==========================================================================================" >&2
+        cat >&2 <<EOF
+==========================================================================================
+ [WARNING] SPEC CPU 2026 installation incomplete in: ${SPEC2026_DIR}
+ Please run './install.sh' inside ${SPEC2026_DIR} to build and install SPEC tools.
+==========================================================================================
+EOF
         exit 1
     fi
     if [ ! -f "${SPEC_CONFIG}" ]; then
-        echo "==========================================================================================" >&2
-        echo " [WARNING] SPEC CPU 2026 configuration file not found: ${SPEC_CONFIG}" >&2
-        echo " Default configuration is located at: ${WORKLOAD_DIR}/scripts/gcc-linux-x86.cfg" >&2
-        echo "==========================================================================================" >&2
+        cat >&2 <<EOF
+==========================================================================================
+ [WARNING] SPEC CPU 2026 configuration file not found: ${SPEC_CONFIG}
+ Default configuration is located at: ${WORKLOAD_DIR}/scripts/gcc-linux-x86.cfg
+==========================================================================================
+EOF
         exit 1
     fi
 }
 
 resolve_cmd() {
-    local t="$1"
-    local ds="$2"
-    local graph_file=""
-    local cmd=""
-    local RUN_PREFIX="env OMP_NUM_THREADS=${OMP_NUM_THREADS} OMP_PROC_BIND=${OMP_PROC_BIND} OMP_PLACES=${OMP_PLACES} numactl --physcpubind=${SELECTED_CPUS}"
-    if [[ "$t" == gapbs_* ]]; then
-        graph_file=$(resolve_graph_file "$t" "$ds")
-    fi
+    local t="$1" ds="$2"
+    local run_prefix="env OMP_NUM_THREADS=${OMP_NUM_THREADS} OMP_PROC_BIND=${OMP_PROC_BIND} OMP_PLACES=${OMP_PLACES} numactl --physcpubind=${SELECTED_CPUS}"
+    local graph_file="" cmd=""
+    [[ "$t" == gapbs_* ]] && graph_file="$(resolve_graph_file "$t" "$ds")"
 
-    local SILO_BIN="${WORKLOAD_DIR}/silo/out-perf.masstree/benchmarks/dbtest"
-    [ ! -f "$SILO_BIN" ] && SILO_BIN="${WORKLOAD_DIR}/silo/out-perf/benchmarks/dbtest"
-
-    local REDIS_RUN_SCRIPT="${WORKLOAD_DIR}/scripts/run_redis.sh"
+    local silo_bin="${WORKLOAD_DIR}/silo/out-perf.masstree/benchmarks/dbtest"
+    [ -f "$silo_bin" ] || silo_bin="${WORKLOAD_DIR}/silo/out-perf/benchmarks/dbtest"
+    local silo_base="${run_prefix} ${silo_bin} --verbose --bench"
 
     case "$t" in
-        stream)
-            cmd="${RUN_PREFIX} ${WORKLOAD_DIR}/stream/stream"
-            ;;
-        stream_copy)
-            cmd="${RUN_PREFIX} ${WORKLOAD_DIR}/stream/stream_copy"
-            ;;
         gapbs_pr)
-            cmd="${RUN_PREFIX} ${GAPBS_DIR}/pr -f ${graph_file} -i ${GAPBS_PR_ITERS} -t ${GAPBS_PR_TOL} -n ${GAPBS_PR_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
+            cmd="${run_prefix} ${GAPBS_DIR}/pr -f ${graph_file} -i ${GAPBS_PR_ITERS} -t ${GAPBS_PR_TOL} -n ${GAPBS_PR_NUM_TRIALS}"
             ;;
         gapbs_tc)
-            cmd="${RUN_PREFIX} ${GAPBS_DIR}/tc -f ${graph_file} -n ${GAPBS_TC_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
+            cmd="${run_prefix} ${GAPBS_DIR}/tc -f ${graph_file} -n ${GAPBS_TC_NUM_TRIALS}"
             ;;
         gapbs_bfs)
-            cmd="${RUN_PREFIX} ${GAPBS_DIR}/bfs -f ${graph_file} -n ${GAPBS_BFS_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
+            cmd="${run_prefix} ${GAPBS_DIR}/bfs -f ${graph_file} -n ${GAPBS_BFS_NUM_TRIALS}"
             ;;
         gapbs_bc)
-            if [ "$ds" == "urand" ]; then
-                cmd="${RUN_PREFIX} ${GAPBS_DIR}/bc -f ${graph_file} -i ${GAPBS_BC_ITERS} -n ${GAPBS_BC_URAND_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
-            else
-                cmd="${RUN_PREFIX} ${GAPBS_DIR}/bc -f ${graph_file} -i ${GAPBS_BC_ITERS} -n ${GAPBS_BC_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
-            fi
+            local trials="${GAPBS_BC_NUM_TRIALS}"
+            [ "$ds" == "urand" ] && trials="${GAPBS_BC_URAND_NUM_TRIALS}"
+            cmd="${run_prefix} ${GAPBS_DIR}/bc -f ${graph_file} -i ${GAPBS_BC_ITERS} -n ${trials}"
             ;;
         gapbs_cc)
-            cmd="${RUN_PREFIX} ${GAPBS_DIR}/cc -f ${graph_file} -n ${GAPBS_CC_NUM_TRIALS} ${GAPBS_EXTRA_ARGS}"
+            cmd="${run_prefix} ${GAPBS_DIR}/cc -f ${graph_file} -n ${GAPBS_CC_NUM_TRIALS}"
             ;;
         gapbs_sssp)
-            local delta="${GAPBS_SSSP_DELTA:-}"
-            if [ -z "$delta" ]; then
-                if [ "$ds" == "road" ]; then
-                    delta=50000
-                else
-                    delta=2
-                fi
-            fi
-            cmd="${RUN_PREFIX} ${GAPBS_DIR}/sssp -f ${graph_file} -n ${GAPBS_SSSP_NUM_TRIALS} -d ${delta} ${GAPBS_EXTRA_ARGS}"
+            local delta="${GAPBS_SSSP_DELTA:-2}"
+            [ -z "${GAPBS_SSSP_DELTA:-}" ] && [ "$ds" == "road" ] && delta=50000
+            cmd="${run_prefix} ${GAPBS_DIR}/sssp -f ${graph_file} -n ${GAPBS_SSSP_NUM_TRIALS} -d ${delta}"
             ;;
         silo_tpcc)
-            cmd="${RUN_PREFIX} ${SILO_BIN} --verbose --bench tpcc --num-threads ${WORKLOAD_CORES} --scale-factor 150 --parallel-loading --runtime ${SILO_TPCC_RUNTIME}"
+            cmd="${silo_base} tpcc --num-threads ${WORKLOAD_CORES} --scale-factor ${SILO_TPCC_SCALE_FACTOR} --parallel-loading --runtime ${SILO_TPCC_RUNTIME}"
             ;;
         silo_ycsb)
-            cmd="${RUN_PREFIX} ${SILO_BIN} --verbose --bench ycsb --num-threads ${WORKLOAD_CORES} --scale-factor 240000 --parallel-loading --runtime ${SILO_YCSB_RUNTIME}"
+            cmd="${silo_base} ycsb --num-threads ${WORKLOAD_CORES} --scale-factor ${SILO_YCSB_SCALE_FACTOR} --parallel-loading --runtime ${SILO_YCSB_RUNTIME}"
             ;;
         silo_queue)
-            cmd="${RUN_PREFIX} ${SILO_BIN} --verbose --bench queue --num-threads 1 --scale-factor 1 --runtime ${SILO_RUNTIME}"
+            cmd="${silo_base} queue --num-threads 1 --scale-factor 1 --runtime ${SILO_RUNTIME}"
             ;;
         silo_bid)
-            cmd="${RUN_PREFIX} ${SILO_BIN} --verbose --bench bid --num-threads ${WORKLOAD_CORES} --scale-factor 55000 --parallel-loading --runtime ${SILO_BID_RUNTIME}"
+            cmd="${silo_base} bid --num-threads ${WORKLOAD_CORES} --scale-factor 55000 --parallel-loading --runtime ${SILO_BID_RUNTIME}"
             ;;
         silo_encstress)
-            cmd="${RUN_PREFIX} ${SILO_BIN} --verbose --bench encstress --num-threads ${WORKLOAD_CORES} --scale-factor 240000 --parallel-loading --runtime ${SILO_RUNTIME}"
+            cmd="${silo_base} encstress --num-threads ${WORKLOAD_CORES} --scale-factor 240000 --parallel-loading --runtime ${SILO_RUNTIME}"
             ;;
         redis)
-            cmd="${RUN_PREFIX} ${REDIS_RUN_SCRIPT} -t ${REDIS_TESTS} -n ${REDIS_REQUESTS} -r ${REDIS_KEYS} -d ${REDIS_DATA_SIZE} -c ${REDIS_CLIENTS} --threads ${REDIS_THREADS} ${REDIS_EXTRA_ARGS}"
+            cmd="${run_prefix} ${WORKLOAD_DIR}/scripts/run_redis.sh -t ${REDIS_TESTS} -n ${REDIS_REQUESTS} -r ${REDIS_KEYS} -d ${REDIS_DATA_SIZE} -c ${REDIS_CLIENTS} --threads ${REDIS_THREADS}${REDIS_EXTRA_ARGS:+ ${REDIS_EXTRA_ARGS}}"
             ;;
         xsbench)
-            cmd="${RUN_PREFIX} ${WORKLOAD_DIR}/xsbench/openmp-threading/XSBench -g 37000 -p 5000000"
+            cmd="${run_prefix} ${WORKLOAD_DIR}/xsbench/openmp-threading/XSBench -g 37000 -p 5000000"
             ;;
         spec2026_*)
             check_spec2026
@@ -350,11 +280,10 @@ resolve_cmd() {
                 exit 1
             fi
             local nobuild_flag=""
-            if [[ "${SPEC_EXTRA_ARGS:-}" != *"--rebuild"* ]] && [[ "${SPEC_EXTRA_ARGS:-}" != *"--nobuild"* ]] && [[ "${SPEC_EXTRA_ARGS:-}" != *"--action"* ]]; then
+            if [[ "${SPEC_EXTRA_ARGS}" != *"--rebuild"* ]] && [[ "${SPEC_EXTRA_ARGS}" != *"--nobuild"* ]] && [[ "${SPEC_EXTRA_ARGS}" != *"--action"* ]]; then
                 nobuild_flag=" --nobuild"
             fi
-            local SPEC_BASE_CMD="${RUN_PREFIX} ${SPEC2026_DIR}/bin/runcpu --config=${SPEC_CONFIG} --copies=${SPEC_COPIES} --threads=${SPEC_THREADS} --size=ref${nobuild_flag}"
-            cmd="${SPEC_BASE_CMD} ${bname}${SPEC_EXTRA_ARGS:+ $SPEC_EXTRA_ARGS}"
+            cmd="${run_prefix} ${SPEC2026_DIR}/bin/runcpu --config=${SPEC_CONFIG} --copies=${SPEC_COPIES} --threads=${SPEC_THREADS} --size=ref${nobuild_flag} ${bname}${SPEC_EXTRA_ARGS:+ ${SPEC_EXTRA_ARGS}}"
             ;;
         *)
             echo "Error: Unknown target '$t'" >&2
@@ -365,12 +294,34 @@ resolve_cmd() {
     echo "$cmd"
 }
 
-if [ "$MODE" == "GET_CMD" ]; then
-    resolve_cmd "$TARGET" "$DATASET_INPUT"
-elif [ "$MODE" == "GET_PRELOAD" ]; then
-    resolve_preload_cmd "$TARGET" "$DATASET_INPUT"
-else
-    CMD=$(resolve_cmd "$TARGET" "$DATASET_INPUT")
-    echo "[exec_workload] Running: $TARGET -> $CMD"
-    eval "$CMD"
+MODE="RUN"
+PARSED_OPTS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --get-cmd)         MODE="GET_CMD"; shift ;;
+        --get-preload-cmd) MODE="GET_PRELOAD"; shift ;;
+        --get-target-exe)  MODE="GET_TARGET_EXE"; shift ;;
+        *)                 PARSED_OPTS+=("$1"); shift ;;
+    esac
+done
+set -- ${PARSED_OPTS[@]+"${PARSED_OPTS[@]}"}
+
+if [ -z "${1:-}" ] || [ "$1" == "-h" ] || [ "$1" == "--help" ]; then
+    show_help
 fi
+
+TARGET="$1"
+DATASET="${2:-}"
+split_gapbs_alias
+DATASET_INPUT="${DATASET:-kron}"
+
+case "$MODE" in
+    GET_TARGET_EXE) resolve_target_exe "$TARGET" ;;
+    GET_CMD)        resolve_cmd "$TARGET" "$DATASET_INPUT" ;;
+    GET_PRELOAD)    resolve_preload_cmd "$TARGET" "$DATASET_INPUT" ;;
+    *)
+        CMD="$(resolve_cmd "$TARGET" "$DATASET_INPUT")"
+        echo "[exec_workload] Running: $TARGET -> $CMD"
+        eval "$CMD"
+        ;;
+esac

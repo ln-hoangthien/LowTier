@@ -2,14 +2,16 @@
 # ------------------------------------------------------------------------------
 # Kernel & Tiered Memory Setup Script
 # Configures kernel tiering parameters, baselines, prefetch sysfs, and THP
-# Usage: sudo ./setup_kernel.sh [--status | --help]
+# Usage: sudo ./setup_kernel.sh [--cleanup | --status | --autotie-start | --autotie-stop | --wrap-cmd <cmd> | --help]
 # ------------------------------------------------------------------------------
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 KERNEL_VER="$(uname -r)"
+KERNEL_VER_LC="${KERNEL_VER,,}"
+
 source "${SCRIPT_DIR}/common.sh"
 source "${SCRIPT_DIR}/cpu_config.sh"
 
@@ -33,13 +35,13 @@ write_sysfs_verified() {
     [ -f "$file" ] || return 1
 
     if ! echo "$val" > "$file" 2>/dev/null; then
-        log_echo "\033[1;33m[WARNING] Failed to write '$val' to sysfs attribute '$label' ($file)!\033[0m"
+        log_echo "${YELLOW}[WARNING] Failed to write '$val' to sysfs attribute '$label' ($file)!${NC}"
         return 1
     fi
-    local readback
+    local readback=""
     read -r readback < "$file" 2>/dev/null || true
     if [ "$readback" != "$val" ]; then
-        log_echo "\033[1;33m[WARNING] Sysfs mismatch for '$label': requested '$val', but kernel read back '$readback'!\033[0m"
+        log_echo "${YELLOW}[WARNING] Sysfs mismatch for '$label': requested '$val', but kernel read back '$readback'!${NC}"
         return 1
     fi
     return 0
@@ -56,6 +58,21 @@ get_prefetch_sysfs() {
     fi
 }
 
+# ------------------------------------------------------------------------------
+# Helper: Resolve baseline directory with glob fallback
+# ------------------------------------------------------------------------------
+resolve_baseline_dir() {
+    local preferred="$1" prefix="$2" d
+    if [ -d "$preferred" ]; then
+        echo "$preferred"
+        return 0
+    fi
+    for d in "${ROOT_DIR}/baselines/${prefix}"*; do
+        [ -d "$d" ] && { echo "$d"; return 0; }
+    done
+    echo "$preferred"
+}
+
 get_hybridtier_hook() {
     local base="${1:-${ROOT_DIR}/baselines/hybridtier}"
     local name="hook.so"
@@ -67,7 +84,7 @@ get_hybridtier_hook() {
 # Helper: Compute usable Node 0 byte quota for Memtis cgroup
 # ------------------------------------------------------------------------------
 compute_memtis_node0_quota() {
-    local node0_total_kb=$(awk '$3 == "MemTotal:" {print $4}' /sys/devices/system/node/node0/meminfo 2>/dev/null || echo 0)
+    local node0_total_kb="$(read_node_meminfo_kb 0 MemTotal)"
     local reserve_kb=2306868  # 2.2 GiB (OS_HEADROOM=3 GiB minus ~0.8 GiB hardware/boot hole)
     local quota_kb=$(( node0_total_kb - reserve_kb ))
     [ "${quota_kb}" -lt 131072 ] && quota_kb=131072
@@ -79,7 +96,7 @@ compute_memtis_node0_quota() {
 # ------------------------------------------------------------------------------
 is_kmigraterd_stuck() {
     local pid st1 t1 st2 t2
-    for pid in $(pgrep -x 'kmigraterd[0-9]+' 2>/dev/null); do
+    for pid in $(pgrep -x 'kmigraterd[0-9]+' 2>/dev/null || true); do
         read -r st1 t1 <<< "$(awk '{print $3, $14 + $15}' "/proc/${pid}/stat" 2>/dev/null || echo "S 0")"
         [ "${st1}" = "R" ] || continue
         sleep 1
@@ -89,41 +106,50 @@ is_kmigraterd_stuck() {
     return 1
 }
 
+_drain_memtis_procs() {
+    local cgroup="$1" pid
+    for pid in $(cat "${cgroup}/cgroup.procs" 2>/dev/null || true); do
+        echo "$pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+    done
+}
+
+_disable_memtis_htmm() {
+    echo "disabled" > "$1/memory.htmm_enabled"
+}
+
 # ------------------------------------------------------------------------------
 # Helper: Safely drain and reset Memtis workload cgroup
 # ------------------------------------------------------------------------------
 reset_memtis_cgroup() {
     local memtis_cgroup="/sys/fs/cgroup/memtis_workload"
     if [ -d "${memtis_cgroup}" ]; then
-        # Short-circuit in-flight demote_node() warm-page rescans before calling kthread_stop().
+        # Short-circuit in-flight demote_node() warm-page rescans before any cgroup/RCU teardown.
         # Raise max_at_node0 to 512 GiB (never "max", which maps to PAGE_COUNTER_MAX != ULONG_MAX).
         [ -f /sys/kernel/mm/htmm/htmm_nowarm ] && echo 1 > /sys/kernel/mm/htmm/htmm_nowarm 2>/dev/null || true
         [ -f "${memtis_cgroup}/memory.max_at_node0" ] && echo 549755813888 > "${memtis_cgroup}/memory.max_at_node0" 2>/dev/null || true
 
-        if [ -f "${memtis_cgroup}/cgroup.procs" ]; then
-            for pid in $(cat "${memtis_cgroup}/cgroup.procs" 2>/dev/null); do
-                echo "$pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
-            done
-        fi
-        sleep 0.5
-
+        # Check for wedged kmigraterd FIRST: writing cgroup.procs or memory.htmm_enabled calls
+        # synchronize_rcu()/kthread_stop() and deadlocks in D state if kmigraterd0 is spinning.
+        local abort_reason=""
         if is_kmigraterd_stuck; then
-            log_echo "\033[1;33m[WARNING] kmigraterd is stuck spinning (Memtis LRU underflow); skipping htmm_enabled=disabled and scheduling clean reboot.\033[0m"
-            touch /run/lowtier_need_reboot 2>/dev/null || true
-        elif [ -f "${memtis_cgroup}/memory.htmm_enabled" ]; then
-            ( echo "disabled" > "${memtis_cgroup}/memory.htmm_enabled" ) </dev/null >/dev/null 2>&1 &
-            local dis_pid=$!
-            for _ in {1..20}; do
-                kill -0 "${dis_pid}" 2>/dev/null || break
-                sleep 0.5
-            done
-            if kill -0 "${dis_pid}" 2>/dev/null; then
-                log_echo "\033[1;33m[WARNING] memory.htmm_enabled=disabled stalled >10s (kthread_stop); scheduling clean reboot.\033[0m"
-                touch /run/lowtier_need_reboot 2>/dev/null || true
+            abort_reason="kmigraterd is stuck spinning (Memtis LRU underflow); skipping cgroup teardown and scheduling immediate reboot."
+        elif [ -f "${memtis_cgroup}/cgroup.procs" ] && ! run_detached_bounded 10 _drain_memtis_procs "${memtis_cgroup}"; then
+            abort_reason="cgroup.procs drain stalled >5s (RCU blocked); scheduling immediate reboot."
+        else
+            sleep 0.5
+            if is_kmigraterd_stuck; then
+                abort_reason="kmigraterd is stuck spinning (Memtis LRU underflow); skipping htmm_enabled=disabled and scheduling immediate reboot."
+            elif [ -f "${memtis_cgroup}/memory.htmm_enabled" ] && ! run_detached_bounded 20 _disable_memtis_htmm "${memtis_cgroup}"; then
+                abort_reason="memory.htmm_enabled=disabled stalled >10s (kthread_stop); scheduling immediate reboot."
             fi
         fi
 
-        rmdir "${memtis_cgroup}" 2>/dev/null || true
+        if [ -n "${abort_reason}" ]; then
+            log_echo "${YELLOW}[WARNING] ${abort_reason}${NC}"
+            touch /run/lowtier_need_reboot 2>/dev/null || true
+        else
+            rmdir "${memtis_cgroup}" 2>/dev/null || true
+        fi
     fi
     [ -f /sys/kernel/mm/htmm/htmm_nowarm ] && echo 0 > /sys/kernel/mm/htmm/htmm_nowarm 2>/dev/null || true
 }
@@ -141,16 +167,21 @@ stop_memtis_ksamplingd() {
 # Helper: Start Memtis ksamplingd daemon (syscall 449)
 # ------------------------------------------------------------------------------
 start_memtis_ksamplingd() {
-    if pgrep -x ksamplingd >/dev/null 2>&1; then
-        log_echo "[+] Memtis ksamplingd daemon is already active (PID $(pgrep -x ksamplingd))."
-        return 0
-    fi
-    python3 -c "import ctypes; ctypes.CDLL(None).syscall(449, -1, 0)" 2>/dev/null || true
-    sleep 0.5
-    if pgrep -x ksamplingd >/dev/null 2>&1; then
-        log_echo "[+] Memtis ksamplingd daemon is active (PID $(pgrep -x ksamplingd))."
+    local ksamp_cpu="${MEMTIS_KSAMPLINGD_CPU:-${PACT_MONITOR_CPU:-30}}"
+    local ksamp_pid="$(pgrep -x ksamplingd 2>/dev/null | head -n 1 || true)"
+    local status_msg="active"
+    if [ -n "${ksamp_pid}" ]; then
+        status_msg="already active"
     else
-        log_echo "\033[1;31m[ERROR] Memtis ksamplingd failed to start or is not running!\033[0m"
+        python3 -c "import ctypes; ctypes.CDLL(None).syscall(449, -1, 0)" 2>/dev/null || true
+        sleep 0.5
+        ksamp_pid="$(pgrep -x ksamplingd 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "${ksamp_pid}" ]; then
+        command -v taskset >/dev/null 2>&1 && taskset -pc "${ksamp_cpu}" "${ksamp_pid}" >/dev/null 2>&1 || true
+        log_echo "[+] Memtis ksamplingd daemon is ${status_msg} (PID ${ksamp_pid}, pinned to CPU ${ksamp_cpu})."
+    else
+        log_echo "${RED}[ERROR] Memtis ksamplingd failed to start or is not running!${NC}"
     fi
 }
 
@@ -192,9 +223,36 @@ ensure_module_loaded() {
     if grep -q "^${mod_id}[[:space:]]" /proc/modules 2>/dev/null; then
         log_echo "[+] ${label} ${mod_name} module loaded."
         return 0
+    fi
+    log_echo "${YELLOW}[WARNING] ${label} kernel detected but ${mod_name}.ko is not loaded!${NC}"
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# Helper: Log active migration prefetch sysfs parameters
+# ------------------------------------------------------------------------------
+log_prefetch_status() {
+    local prefetch_sysfs="$1" prefix="${2:-Migration Prefetch}"
+    local cur_en="$(read_sysfs "${prefetch_sysfs}/enabled")"
+    local cur_naive="$(read_sysfs "${prefetch_sysfs}/naive")"
+    local cur_hint="$(read_sysfs "${prefetch_sysfs}/hint")"
+    local cur_adap="$(read_sysfs "${prefetch_sysfs}/adaptive")"
+    local cur_prom="$(read_sysfs "${prefetch_sysfs}/promote_distance")"
+    local cur_dem="$(read_sysfs "${prefetch_sysfs}/demote_distance")"
+    local cur_min="$(read_sysfs "${prefetch_sysfs}/min_distance")"
+    local cur_max="$(read_sysfs "${prefetch_sysfs}/max_distance")"
+
+    local engine_str="deep-tune"
+    [ "$cur_naive" == "1" ] && engine_str="naive"
+
+    if [ "$cur_en" == "0" ]; then
+        log_echo "[*] ${prefix} (${prefetch_sysfs}): enabled=0 (disabled), hint=${cur_hint:-0}"
+    elif [ -f "${prefetch_sysfs}/promote_distance" ]; then
+        local mode_str="static"
+        [ "$cur_adap" == "1" ] && mode_str="adaptive"
+        log_echo "[*] ${prefix} (${prefetch_sysfs}): enabled=${cur_en} (engine=${engine_str}, promote=${cur_prom:-N/A}, demote=${cur_dem:-N/A}, mode=${mode_str}${cur_min:+, min_dist=${cur_min}}${cur_max:+, max_dist=${cur_max}}), hint=${cur_hint:-0}"
     else
-        log_echo "\033[1;33m[WARNING] ${label} kernel detected but ${mod_name}.ko is not loaded!\033[0m"
-        return 1
+        log_echo "[*] ${prefix} (${prefetch_sysfs}): enabled=${cur_en} (engine=${engine_str}), hint=${cur_hint:-0}"
     fi
 }
 
@@ -204,9 +262,12 @@ ensure_module_loaded() {
 log_tiering_status() {
     local demote_en="$(read_sysfs /sys/kernel/mm/numa/demotion_enabled)"
     local numa_bal="$(sysctl -n kernel.numa_balancing 2>/dev/null || true)"
-    local tiers="$(ls -d /sys/devices/virtual/memory_tiering/memory_tier* 2>/dev/null | xargs -n 1 basename 2>/dev/null | tr '\n' ' ' || true)"
-    log_echo "[*] Node 0 Tiering Status: demotion_enabled=${demote_en:-false}, numa_balancing=${numa_bal}${tiers:+, tiers=[${tiers% }]}"
-    log_echo "[*] Node 0 Watermark Buffer: min_free_kbytes=$(sysctl -n vm.min_free_kbytes 2>/dev/null), watermark_scale_factor=$(sysctl -n vm.watermark_scale_factor 2>/dev/null)"
+    local tiers="" d
+    for d in /sys/devices/virtual/memory_tiering/memory_tier*; do
+        [ -d "$d" ] && tiers+="${tiers:+ }${d##*/}"
+    done
+    log_echo "[*] Node 0 Tiering Status: demotion_enabled=${demote_en:-false}, numa_balancing=${numa_bal}${tiers:+, tiers=[${tiers}]}"
+    log_echo "[*] Node 0 Watermark Buffer: min_free_kbytes=$(sysctl -n vm.min_free_kbytes 2>/dev/null || echo N/A), watermark_scale_factor=$(sysctl -n vm.watermark_scale_factor 2>/dev/null || echo N/A)"
 }
 
 # ------------------------------------------------------------------------------
@@ -219,15 +280,7 @@ show_status() {
     log_echo " Kernel Tiering & Prefetch Configuration Status (${KERNEL_VER})"
     log_echo "=========================================================================================="
     if [ -n "$prefetch_sysfs" ]; then
-        local cur_en="$(read_sysfs "${prefetch_sysfs}/enabled")"
-        local cur_naive="$(read_sysfs "${prefetch_sysfs}/naive")"
-        local cur_hint="$(read_sysfs "${prefetch_sysfs}/hint")"
-        local cur_adap="$(read_sysfs "${prefetch_sysfs}/adaptive")"
-        local cur_prom="$(read_sysfs "${prefetch_sysfs}/promote_distance")"
-        local cur_dem="$(read_sysfs "${prefetch_sysfs}/demote_distance")"
-        local cur_min="$(read_sysfs "${prefetch_sysfs}/min_distance")"
-        local cur_max="$(read_sysfs "${prefetch_sysfs}/max_distance")"
-        log_echo "[*] Migration Prefetch (${prefetch_sysfs}): enabled=${cur_en}, engine=$([ "${cur_naive}" == "1" ] && echo "naive" || echo "deep-tune"), adaptive=${cur_adap}, hint=${cur_hint}, promote=${cur_prom:-N/A}, demote=${cur_dem:-N/A}, min=${cur_min:-N/A}, max=${cur_max:-N/A}"
+        log_prefetch_status "$prefetch_sysfs" "Migration Prefetch"
     else
         log_echo "[*] Migration Prefetch: Not present in this kernel"
     fi
@@ -252,10 +305,13 @@ configure_kernel() {
         rmmod kswapdrst 2>/dev/null || true
     fi
 
-    if [[ "${KERNEL_VER,,}" =~ prefetch ]]; then
-        local mon_bin="${ROOT_DIR}/baselines/tier-prefetch-mon/tier-prefetch-mon"
-        if [ ! -x "${mon_bin}" ] && [ -d "${ROOT_DIR}/baselines/tier-prefetch-mon" ]; then
-            make -C "${ROOT_DIR}/baselines/tier-prefetch-mon" >/dev/null 2>&1 || true
+    # Rebuild tier-prefetch-mon only when missing or any source/header/Makefile changed
+    if [[ "${KERNEL_VER_LC}" == *prefetch* ]]; then
+        local mon_dir="${ROOT_DIR}/baselines/tier-prefetch-mon"
+        local mon_bin="${mon_dir}/tier-prefetch-mon"
+        if [ -d "${mon_dir}" ] && { [ ! -x "${mon_bin}" ] || [ -n "$(find "${mon_dir}" -maxdepth 1 \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) -newer "${mon_bin}" 2>/dev/null)" ]; }; then
+            make -C "${mon_dir}" clean >/dev/null 2>&1 || true
+            make -C "${mon_dir}" >/dev/null 2>&1 || true
         fi
         killall -9 tier-prefetch-mon 2>/dev/null || true
     fi
@@ -263,10 +319,10 @@ configure_kernel() {
     # ------------------
     # NOMAD Setup
     # ------------------
-    if [[ "${KERNEL_VER,,}" =~ nomad ]]; then
-        local nomad_dir="${ROOT_DIR}/baselines/nomad"
-        [[ "${KERNEL_VER,,}" =~ alto ]] && nomad_dir+="-alto"
-        [ ! -d "${nomad_dir}" ] && nomad_dir=$(ls -d ${ROOT_DIR}/baselines/nomad* 2>/dev/null | head -n 1 || true)
+    if [[ "${KERNEL_VER_LC}" == *nomad* ]]; then
+        local nomad_pref="${ROOT_DIR}/baselines/nomad"
+        [[ "${KERNEL_VER_LC}" == *alto* ]] && nomad_pref+="-alto"
+        local nomad_dir="$(resolve_baseline_dir "$nomad_pref" "nomad")"
         ensure_module_loaded "async_promote" "${nomad_dir}" "nomad_module" "Nomad" || true
 
         log_echo "[*] Activating Nomad Tiered NUMA Balancing (mode 2) and demotion..."
@@ -276,7 +332,7 @@ configure_kernel() {
     # ------------------
     # Memtis Setup
     # ------------------
-    elif [[ "${KERNEL_VER,,}" =~ memtis|htmm ]]; then
+    elif [[ "${KERNEL_VER_LC}" == *memtis* || "${KERNEL_VER_LC}" == *htmm* ]]; then
         log_echo "[*] Activating Memtis kernel tiering environment (htmm_mode=2 from T=0)..."
         sysctl -w kernel.numa_balancing=0 >/dev/null 2>&1 || true
         echo false > /sys/kernel/mm/numa/demotion_enabled 2>/dev/null || true
@@ -297,10 +353,10 @@ configure_kernel() {
         fi
 
         # Apply memory.max_at_node0 immediately so Memtis manages Node 0 from T=0
-        local node0_usable_bytes=$(compute_memtis_node0_quota)
+        local node0_usable_bytes="$(compute_memtis_node0_quota)"
         if [ -f "${memtis_cgroup}/memory.max_at_node0" ]; then
             echo "${node0_usable_bytes}" > "${memtis_cgroup}/memory.max_at_node0" 2>/dev/null || true
-            log_echo "[*] Memtis Node 0 Memory Quota set to: $(cat "${memtis_cgroup}/memory.max_at_node0" 2>/dev/null || echo "${node0_usable_bytes}") bytes"
+            log_echo "[*] Memtis Node 0 Memory Quota set to: $(read_sysfs "${memtis_cgroup}/memory.max_at_node0" || echo "${node0_usable_bytes}") bytes"
         fi
 
         # Activate HTMM sampling & migration immediately (no autotie deferral)
@@ -310,10 +366,10 @@ configure_kernel() {
     # ------------------
     # Colloid Setup
     # ------------------
-    elif [[ "${KERNEL_VER,,}" =~ colloid ]]; then
-        local colloid_dir="${ROOT_DIR}/baselines/colloid-tpp"
-        [[ "${KERNEL_VER,,}" =~ alto ]] && colloid_dir+="-alto"
-        [ ! -d "${colloid_dir}" ] && colloid_dir=$(ls -d ${ROOT_DIR}/baselines/colloid* 2>/dev/null | head -n 1 || true)
+    elif [[ "${KERNEL_VER_LC}" == *colloid* ]]; then
+        local colloid_pref="${ROOT_DIR}/baselines/colloid-tpp"
+        [[ "${KERNEL_VER_LC}" == *alto* ]] && colloid_pref+="-alto"
+        local colloid_dir="$(resolve_baseline_dir "$colloid_pref" "colloid")"
 
         ensure_module_loaded "tierinit" "${colloid_dir}" "tierinit" "Colloid" || true
         ensure_module_loaded "colloid-mon" "${colloid_dir}" "colloid-mon" "Colloid" || true
@@ -325,9 +381,8 @@ configure_kernel() {
     # ------------------
     # PACT Setup
     # ------------------
-    elif [[ "${KERNEL_VER,,}" =~ pact ]]; then
-        local pact_dir="${ROOT_DIR}/baselines/pact"
-        [ ! -d "${pact_dir}" ] && pact_dir=$(ls -d ${ROOT_DIR}/baselines/pact* 2>/dev/null | head -n 1 || true)
+    elif [[ "${KERNEL_VER_LC}" == *pact* ]]; then
+        local pact_dir="$(resolve_baseline_dir "${ROOT_DIR}/baselines/pact" "pact")"
 
         ensure_module_loaded "tierinit" "${pact_dir}" "tierinit" "PACT" || true
         ensure_module_loaded "kswapdrst" "${pact_dir}" "kswapdrst" "PACT" || true
@@ -336,37 +391,34 @@ configure_kernel() {
             log_echo "[*] Building PACT daemon (${pact_dir}/src/pact)..."
             make -C "${pact_dir}/src" >/dev/null 2>&1 || true
         fi
-        if [ ! -x "${pact_dir}/src/pact" ]; then
-            log_echo "\033[1;31m[ERROR] PACT daemon binary not found or failed to build: ${pact_dir}/src/pact\033[0m"
-        fi
+        [ -x "${pact_dir}/src/pact" ] || log_echo "${RED}[ERROR] PACT daemon binary not found or failed to build: ${pact_dir}/src/pact${NC}"
 
-        # Match original PACT methodology (run-pact.sh): start with demotion_enabled=0 and
-        # zone_reclaim_mode=0 so heavy initial allocations overflow smoothly to Node 1 without
-        # hanging in direct reclaim; PACT's balance loop (Algorithm 2) toggles demotion_enabled online.
-        log_echo "[*] Activating PACT kernel tiering environment (demotion_enabled=false; controlled online by PACT)..."
+        # Keep kernel LRU demotion continuously enabled (matching MoatLab/PACT main's continuous
+        # demotion behavior) with zone_reclaim_mode=0 so Node 0 overflows cleanly to Node 1 and
+        # PACT's balance loop never permanently locks demotion_enabled=0 after an ingestion burst.
+        log_echo "[*] Activating PACT kernel tiering environment (demotion_enabled=true)..."
         sysctl -w vm.zone_reclaim_mode=0 >/dev/null 2>&1 || true
         sysctl -w kernel.numa_balancing=0 >/dev/null 2>&1 || true
-        echo false > /sys/kernel/mm/numa/demotion_enabled 2>/dev/null || true
+        echo true > /sys/kernel/mm/numa/demotion_enabled 2>/dev/null || true
 
     # ------------------
     # HybridTier Setup
     # ------------------
-    elif [[ "${KERNEL_VER,,}" =~ hybridtier ]]; then
-        local hybridtier_dir="${ROOT_DIR}/baselines/hybridtier"
-        [ ! -d "${hybridtier_dir}" ] && hybridtier_dir=$(ls -d ${ROOT_DIR}/baselines/hybridtier* 2>/dev/null | head -n 1 || true)
-
+    elif [[ "${KERNEL_VER_LC}" == *hybridtier* ]]; then
+        local hybridtier_dir="$(resolve_baseline_dir "${ROOT_DIR}/baselines/hybridtier" "hybridtier")"
         local hook_so="$(get_hybridtier_hook "${hybridtier_dir}")"
         local hook_target="$(basename "${hook_so}")"
-        local fast_mem_gb=$(awk '$3 == "MemTotal:" {g=int(($4 + 524288) / 1048576); if (g < 1) g=1; print g}' /sys/devices/system/node/node0/meminfo 2>/dev/null || echo 16)
+        local node0_kb="$(read_node_meminfo_kb 0 MemTotal)"
+        local fast_mem_gb=$(( (node0_kb + 524288) / 1048576 ))
+        [ "${fast_mem_gb}" -lt 1 ] && fast_mem_gb=1
 
         if [ -d "${hybridtier_dir}/hook" ]; then
             make -B -C "${hybridtier_dir}/hook" "${hook_target}" TARGET_EXE_NAME="${TARGET_EXE_NAME}" FAST_MEMORY_SIZE_GB="${fast_mem_gb}" >/dev/null 2>&1 || true
         fi
-
         if [ -f "${hook_so}" ]; then
             log_echo "[+] HybridTier hook library built: ${hook_so} (target=${TARGET_EXE_NAME}, fast_mem=${fast_mem_gb} GB)"
         else
-            log_echo "\033[1;31m[ERROR] HybridTier hook library missing: ${hook_so}\033[0m"
+            log_echo "${RED}[ERROR] HybridTier hook library missing: ${hook_so}${NC}"
         fi
 
         log_echo "[*] Activating HybridTier kernel environment..."
@@ -386,7 +438,7 @@ configure_kernel() {
     # ------------------------------------
     # AutoNUMA / Generic Setup
     # ------------------------------------
-    elif [[ "${KERNEL_VER,,}" =~ generic || "${KERNEL_VER,,}" =~ autonuma ]]; then
+    elif [[ "${KERNEL_VER_LC}" == *generic* || "${KERNEL_VER_LC}" == *autonuma* ]]; then
         ensure_module_loaded "tierinit" "${ROOT_DIR}/baselines/autonuma" "tierinit" "AutoNUMA" || true
 
         log_echo "[*] Activating AutoNUMA + Tiered Balancing (mode 3) and demotion..."
@@ -420,39 +472,14 @@ configure_kernel() {
             write_sysfs_verified "${prefetch_sysfs}/promote_distance" "${PREFETCH_PROMOTE_DISTANCE}" "promote_distance" || true
             write_sysfs_verified "${prefetch_sysfs}/demote_distance"  "${PREFETCH_DEMOTE_DISTANCE}"  "demote_distance" || true
         fi
-
-        local cur_en cur_naive cur_hint cur_adap cur_prom cur_dem cur_min cur_max
-        cur_en="$(read_sysfs "${prefetch_sysfs}/enabled")"
-        cur_naive="$(read_sysfs "${prefetch_sysfs}/naive")"
-        cur_hint="$(read_sysfs "${prefetch_sysfs}/hint")"
-        cur_adap="$(read_sysfs "${prefetch_sysfs}/adaptive")"
-        cur_prom="$(read_sysfs "${prefetch_sysfs}/promote_distance")"
-        cur_dem="$(read_sysfs "${prefetch_sysfs}/demote_distance")"
-        cur_min="$(read_sysfs "${prefetch_sysfs}/min_distance")"
-        cur_max="$(read_sysfs "${prefetch_sysfs}/max_distance")"
-
-        local engine_str="deep-tune"
-        [ "$cur_naive" == "1" ] && engine_str="naive"
-        if [ "$cur_en" == "0" ]; then
-            log_echo "[*] Migration Prefetch Online Parameters (${prefetch_sysfs}): enabled=0 (disabled), hint=${cur_hint:-0}"
-        elif [ -f "${prefetch_sysfs}/promote_distance" ]; then
-            local extra_info=""
-            [ -n "$cur_min" ] && extra_info+=", min_dist=${cur_min}"
-            [ -n "$cur_max" ] && extra_info+=", max_dist=${cur_max}"
-            local mode_str="static"
-            [ "$cur_adap" == "1" ] && mode_str="adaptive"
-            local tier_info=" (engine=${engine_str}, promote=${cur_prom:-$PREFETCH_PROMOTE_DISTANCE}, demote=${cur_dem:-$PREFETCH_DEMOTE_DISTANCE}, mode=${mode_str}${extra_info})"
-            log_echo "[*] Migration Prefetch Online Parameters (${prefetch_sysfs}): enabled=${cur_en}${tier_info}, hint=${cur_hint:-0}"
-        else
-            log_echo "[*] Migration Prefetch Online Parameters (${prefetch_sysfs}): enabled=${cur_en} (engine=${engine_str}), hint=${cur_hint:-0}"
-        fi
+        log_prefetch_status "$prefetch_sysfs" "Migration Prefetch Online Parameters"
     fi
 
     # ------------------------------------------------------------------------------------------
     # Transparent Huge Pages (THP) Online Configuration
     # ------------------------------------------------------------------------------------------
     local thp_target="${THP_MODE:-madvise}"
-    [[ ! "${thp_target}" =~ ^(always|madvise|never)$ ]] && thp_target="madvise"
+    [[ "${thp_target}" =~ ^(always|madvise|never)$ ]] || thp_target="madvise"
 
     # Always keep defrag=madvise (Linux default) to avoid synchronous compaction stalls on a tight fast tier
     local defrag_target="madvise"
@@ -479,26 +506,24 @@ autotie_start() {
     local pact_watcher_pid_file="/tmp/pact_watcher_pid"
     rm -f "${pact_actual_pid_file}" "${pact_watcher_pid_file}"
 
-    local pact_bin="${ROOT_DIR}/baselines/pact/src/pact"
-    [ ! -x "${pact_bin}" ] && pact_bin=$(ls -d "${ROOT_DIR}"/baselines/pact*/src/pact 2>/dev/null | head -n 1 || true)
+    local pact_dir="$(resolve_baseline_dir "${ROOT_DIR}/baselines/pact" "pact")"
+    local pact_bin="${pact_dir}/src/pact"
 
     local is_pact=0 need_pact=0
-    if [[ "${KERNEL_VER,,}" =~ pact ]]; then
+    if [[ "${KERNEL_VER_LC}" == *pact* ]]; then
         is_pact=1
         if [ -x "${pact_bin}" ]; then
             need_pact=1
         else
-            log_echo "\033[1;31m[ERROR] PACT kernel running but binary is missing: ${pact_bin:-baselines/pact/src/pact}\033[0m"
+            log_echo "${RED}[ERROR] PACT kernel running but binary is missing: ${pact_bin}${NC}"
         fi
     fi
 
-    local is_prefetch=0
-    [[ "${KERNEL_VER,,}" =~ prefetch ]] && is_prefetch=1
-
-    local has_embedded_mon=0
+    local is_prefetch=0 has_embedded_mon=0
+    [[ "${KERNEL_VER_LC}" == *prefetch* ]] && is_prefetch=1
     if [ ${need_pact} -eq 1 ] && strings "${pact_bin}" 2>/dev/null | grep -q "prefetch_coro"; then
         has_embedded_mon=1
-    elif [[ "${KERNEL_VER,,}" =~ hybridtier ]]; then
+    elif [[ "${KERNEL_VER_LC}" == *hybridtier* ]]; then
         local hybrid_hook="$(get_hybridtier_hook)"
         if [ -f "${hybrid_hook}" ] && strings "${hybrid_hook}" 2>/dev/null | grep -q "hybridtier_prefetch"; then
             has_embedded_mon=1
@@ -518,13 +543,13 @@ autotie_start() {
     fi
 
     # PACT is a userspace daemon that requires the workload's PID (--workload <PID>).
-    # Match original run-pact.sh: do NOT wait for Read Time / ingestion logs; simply wait
-    # briefly for the workload process to spawn, then attach immediately.
-    # Because configure_kernel() sets demotion_enabled=false and vm.zone_reclaim_mode=0,
-    # initial bombard allocations overflow cleanly to Node 1 without hanging in direct reclaim.
+    # Wait briefly for the workload process to spawn, then attach immediately.
+    # Default PACT_DEMOTION_MARGIN=UINT64_MAX keeps /sys/kernel/mm/numa/demotion_enabled=1
+    # continuously (balance.c saturates n_promoted + margin to UINT64_MAX), preventing
+    # ingestion-phase kswapd bursts from permanently locking demotion off.
     if [ ${need_pact} -eq 1 ]; then
         local pact_log_file="${TARGET_DIR:-/tmp}/pact_${FILENAME_SUFFIX:-run}.log"
-        local pact_margin="${PACT_DEMOTION_MARGIN:-25000}"
+        local pact_margin="${PACT_DEMOTION_MARGIN:-18446744073709551615}"
         local is_multi_pid=0
         local spec_pgrep_pat="_base\\."
         if [ "${target_exe}" = "runcpu" ] || [ "${target_exe}" = "specperl" ]; then
@@ -546,17 +571,16 @@ autotie_start() {
 
                 while true; do
                     if [ "${target_exe}" = "run_redis.sh" ] || [ "${target_exe}" = "redis-server" ]; then
-                        target_pid=$(pgrep -n -x redis-server 2>/dev/null || true)
+                        target_pid="$(pgrep -n -x redis-server 2>/dev/null || true)"
                     elif [ ${is_multi_pid} -eq 1 ]; then
-                        target_pid=$(pgrep -n -f "${spec_pgrep_pat}" 2>/dev/null || true)
+                        target_pid="$(pgrep -n -f "${spec_pgrep_pat}" 2>/dev/null || true)"
                     elif [ -n "${target_exe}" ] && [ "${target_exe}" != "*" ]; then
-                        target_pid=$(pgrep -n -x "${target_exe}" 2>/dev/null || true)
+                        target_pid="$(pgrep -n -x "${target_exe}" 2>/dev/null || true)"
                     fi
 
                     if [ -n "${target_pid}" ] && [ "${target_pid}" != "${last_attached_pid}" ]; then
                         break
                     fi
-
                     if [ ${is_multi_pid} -eq 0 ]; then
                         attempts=$((attempts + 1))
                         [ ${attempts} -ge ${max_attempts} ] && break
@@ -566,7 +590,7 @@ autotie_start() {
 
                 if [ -z "${target_pid}" ] || [ "${target_pid}" = "${last_attached_pid}" ]; then
                     if [ ${attached_any} -eq 0 ]; then
-                        echo -e "\033[1;31m[!] WARNING: PACT attacher could not find running workload '${target_exe}'!\033[0m" >&2
+                        echo -e "${RED}[!] WARNING: PACT attacher could not find running workload '${target_exe}'!${NC}" >&2
                     fi
                     break
                 fi
@@ -577,7 +601,7 @@ autotie_start() {
 
                 # For SPEC multi-invocation wrappers, refresh to the newest child in case we woke on a launcher shell
                 if [ ${is_multi_pid} -eq 1 ]; then
-                    local newer_pid=$(pgrep -n -f "${spec_pgrep_pat}" 2>/dev/null || true)
+                    local newer_pid="$(pgrep -n -f "${spec_pgrep_pat}" 2>/dev/null || true)"
                     if [ -n "${newer_pid}" ] && [ "${newer_pid}" != "${last_attached_pid}" ]; then
                         target_pid="${newer_pid}"
                     fi
@@ -589,7 +613,7 @@ autotie_start() {
                     echo "[+] PACT daemon attaching immediately to PID ${target_pid} (demotion_margin=${pact_margin})..."
 
                     # Temporarily expand Thread 0's affinity so PACT discovers all workload cores at startup, then restore
-                    local orig_mask=$(taskset -p "${target_pid}" 2>/dev/null | awk '{print $NF}')
+                    local orig_mask="$(taskset -p "${target_pid}" 2>/dev/null | awk '{print $NF}' || true)"
                     taskset -p -c "${WORKLOAD_CPU_RANGE}" "${target_pid}" >/dev/null 2>&1 || true
 
                     "${pact_bin}" --workload "${target_pid}" --monitor-cpu "${PACT_MONITOR_CPU}" --migration-cpu "${PACT_MIGRATION_CPU}" --demotion-margin "${pact_margin}" --log-level 2 >> "${pact_log_file}" 2>&1 &
@@ -597,12 +621,8 @@ autotie_start() {
                     echo "${actual_pact_pid}" > "${pact_actual_pid_file}"
 
                     ( sleep 0.5; [ -n "${orig_mask}" ] && taskset -p "${orig_mask}" "${target_pid}" >/dev/null 2>&1 || true ) &
-                    wait "${actual_pact_pid}"
+                    wait "${actual_pact_pid}" || true
                     rm -f "${pact_actual_pid_file}"
-
-                    if [ ${is_multi_pid} -eq 1 ]; then
-                        echo false > /sys/kernel/mm/numa/demotion_enabled 2>/dev/null || true
-                    fi
                 fi
 
                 [ ${is_multi_pid} -eq 0 ] && break
@@ -615,57 +635,45 @@ autotie_start() {
 }
 
 # ------------------------------------------------------------------------------
-# Helper: Gracefully stop a daemon PID (SIGINT, wait, then SIGKILL if alive)
-# ------------------------------------------------------------------------------
-stop_pid_gracefully() {
-    local pid="$1" wait_sec="${2:-0.2}"
-    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null || return 0
-    kill -INT "${pid}" 2>/dev/null || true
-    sleep "${wait_sec}"
-    kill -0 "${pid}" 2>/dev/null && kill -9 "${pid}" 2>/dev/null || true
-}
-
-# ------------------------------------------------------------------------------
 # Helper Daemons: Stop userspace daemons and clean up tiering state
 # ------------------------------------------------------------------------------
 autotie_stop() {
-    stop_pid_gracefully "$(cat "/tmp/tier_prefetch_mon.pid" 2>/dev/null || true)" 0.2
-    rm -f "/tmp/tier_prefetch_mon.pid"
+    stop_pid_gracefully "$(read_sysfs /tmp/tier_prefetch_mon.pid)" 4 INT
+    rm -f /tmp/tier_prefetch_mon.pid
 
     local pact_actual_pid_file="/tmp/pact_actual_pid"
     local pact_watcher_pid_file="/tmp/pact_watcher_pid"
 
     # Stop watcher first so a multi-PID loop cannot spawn a new PACT during teardown
-    local watcher_pid=$(cat "${pact_watcher_pid_file}" 2>/dev/null || true)
-    if [ -n "${watcher_pid}" ]; then
-        kill -9 "${watcher_pid}" 2>/dev/null || true
-    fi
+    local watcher_pid="$(read_sysfs "${pact_watcher_pid_file}")"
+    [ -n "${watcher_pid}" ] && kill -9 "${watcher_pid}" 2>/dev/null || true
 
-    local actual_pact_pid=$(cat "${pact_actual_pid_file}" 2>/dev/null || true)
+    local actual_pact_pid="$(read_sysfs "${pact_actual_pid_file}")"
     if [ -n "${actual_pact_pid}" ] && kill -0 "${actual_pact_pid}" 2>/dev/null; then
         log_echo "[*] Waiting for PACT daemon (PID ${actual_pact_pid}) to finalize..."
-        for i in {1..20}; do
+        local i
+        for (( i = 0; i < 20; i++ )); do
             kill -0 "${actual_pact_pid}" 2>/dev/null || break
             sleep 0.1
         done
-        stop_pid_gracefully "${actual_pact_pid}" 0.5
+        stop_pid_gracefully "${actual_pact_pid}" 10 INT
     fi
     rm -f "${pact_actual_pid_file}" "${pact_watcher_pid_file}"
 
     # Terminate orphan perf stat process spawned by HybridTier's hook.so
-    if [[ "${KERNEL_VER,,}" =~ hybridtier ]]; then
+    if [[ "${KERNEL_VER_LC}" == *hybridtier* ]]; then
         pkill -f "perf stat -I 60000" 2>/dev/null || true
     fi
 
-    if [[ "${KERNEL_VER,,}" =~ memtis|htmm ]]; then
+    if [[ "${KERNEL_VER_LC}" == *memtis* || "${KERNEL_VER_LC}" == *htmm* ]]; then
         # 1) Stop ksamplingd first while htmm_mode=2 (fast 2ms exit, stops lru_lock/cooling churn)
         # 2) Stop kmigraterd before setting htmm_mode=0 (avoids promote_node() HTMM_NO_MIG uninitialized-tmp bug)
         stop_memtis_ksamplingd
         reset_memtis_cgroup
         [ -f /sys/kernel/mm/htmm/htmm_mode ] && echo 0 > /sys/kernel/mm/htmm/htmm_mode 2>/dev/null || true
-    elif [[ "${KERNEL_VER,,}" =~ pact ]]; then
+    elif [[ "${KERNEL_VER_LC}" == *pact* ]]; then
         echo false > /sys/kernel/mm/numa/demotion_enabled 2>/dev/null || true
-    elif [[ ! "${KERNEL_VER,,}" =~ hybridtier ]]; then
+    elif [[ "${KERNEL_VER_LC}" != *hybridtier* ]]; then
         sysctl -w kernel.numa_balancing=0 >/dev/null 2>&1 || true
     fi
 }
@@ -676,10 +684,8 @@ autotie_stop() {
 autotie_wrap() {
     shift
     local prefix=""
-    if command -v prlimit >/dev/null 2>&1; then
-        prefix="prlimit --stack=unlimited -- "
-    fi
-    if [[ "${KERNEL_VER,,}" =~ hybridtier ]]; then
+    command -v prlimit >/dev/null 2>&1 && prefix="prlimit --stack=unlimited -- "
+    if [[ "${KERNEL_VER_LC}" == *hybridtier* ]]; then
         local hybrid_hook="$(get_hybridtier_hook)"
         if [ -f "${hybrid_hook}" ]; then
             echo "${prefix}env LD_PRELOAD=\"${hybrid_hook}\${LD_PRELOAD:+:\$LD_PRELOAD}\" TARGET_EXE_NAME=\"${TARGET_EXE_NAME}\" $*"
@@ -697,11 +703,8 @@ cleanup_kernel() {
 
     echo "madvise" > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
     echo "madvise" > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
-    if [ "${KEEP_PRELOAD_CACHE:-0}" != "1" ]; then
-        rm -f /run/lowtier_preloaded_graph
-        sync
-        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-    fi
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 
     killall tier-prefetch-mon 2>/dev/null || true
     rmmod colloid-mon 2>/dev/null || true
@@ -714,31 +717,39 @@ cleanup_kernel() {
 # ------------------------------------------------------------------------------
 # Help / Usage Banner
 # ------------------------------------------------------------------------------
-if [ "${1:-}" == "-h" ] || [ "${1:-}" == "--help" ]; then
-    echo "Usage: sudo $0 [--cleanup | --status | --autotie-start | --autotie-stop | --wrap-cmd <cmd> | --help]"
-    echo "  (No arguments)  : Configure kernel tiering, baseline daemons, prefetch sysfs, and THP"
-    echo "  --autotie-start : Start baseline autotie background watcher / cgroup attachment"
-    echo "  --autotie-stop  : Stop baseline autotie daemons and cleanup"
-    echo "  --wrap-cmd <cmd>: Wrap workload command with required preload environment (HybridTier)"
-    echo "  --cleanup, -c   : Reset kernel tiering state (cgroup/THP) and unload tiering modules"
-    echo "  --status,  -s   : Show current kernel tiering and prefetch parameters"
-    exit 0
-fi
+show_help() {
+    cat <<EOF
+Usage: sudo $0 [--cleanup | --status | --autotie-start | --autotie-stop | --wrap-cmd <cmd> | --help]
+  (No arguments)  : Configure kernel tiering, baseline daemons, prefetch sysfs, and THP
+  --autotie-start : Start baseline autotie background watcher / cgroup attachment
+  --autotie-stop  : Stop baseline autotie daemons and cleanup
+  --wrap-cmd <cmd>: Wrap workload command with required preload environment (HybridTier)
+  --cleanup, -c   : Reset kernel tiering state (cgroup/THP) and unload tiering modules
+  --status,  -s   : Show current kernel tiering and prefetch parameters
+EOF
+}
+
+# Handle read-only commands before root elevation
+case "${1:-}" in
+    -h|--help)   show_help; exit 0 ;;
+    -s|--status) show_status; exit 0 ;;
+    --wrap-cmd)  autotie_wrap "$@"; exit 0 ;;
+esac
 
 # ------------------------------------------------------------------------------
 # Root Privilege Elevation (write/configure commands require root; status/help do not)
 # ------------------------------------------------------------------------------
-if [ "$EUID" -ne 0 ] && [ "${1:-}" != "--wrap-cmd" ] && [ "${1:-}" != "--status" ] && [ "${1:-}" != "-s" ] && [ "${1:-}" != "--help" ] && [ "${1:-}" != "-h" ]; then
+if [ "$EUID" -ne 0 ]; then
     echo "[!] Kernel setup requires root privileges. Elevating via sudo..."
     exec sudo env PATH="$PATH" ROOT_DIR="$ROOT_DIR" THP_MODE="${THP_MODE}" \
         PREFETCH_ENABLED="${PREFETCH_ENABLED}" PREFETCH_NAIVE="${PREFETCH_NAIVE}" \
-        PREFETCH_ADAPTIVE="${PREFETCH_ADAPTIVE}" \
-        PREFETCH_HINT="${PREFETCH_HINT}" PREFETCH_PROMOTE_DISTANCE="${PREFETCH_PROMOTE_DISTANCE}" \
+        PREFETCH_ADAPTIVE="${PREFETCH_ADAPTIVE}" PREFETCH_HINT="${PREFETCH_HINT}" \
+        PREFETCH_PROMOTE_DISTANCE="${PREFETCH_PROMOTE_DISTANCE}" \
         PREFETCH_DEMOTE_DISTANCE="${PREFETCH_DEMOTE_DISTANCE}" \
         PREFETCH_MIN_DISTANCE="${PREFETCH_MIN_DISTANCE}" \
         PREFETCH_MAX_DISTANCE="${PREFETCH_MAX_DISTANCE}" \
         TARGET_EXE_NAME="${TARGET_EXE_NAME}" \
-        KEEP_PRELOAD_CACHE="${KEEP_PRELOAD_CACHE:-0}" \
+        TARGET_DIR="${TARGET_DIR:-}" FILENAME_SUFFIX="${FILENAME_SUFFIX:-}" \
         REGRESS_LOG_FILE="${REGRESS_LOG_FILE:-}" "$0" "$@"
 fi
 
@@ -746,22 +757,9 @@ fi
 # Main Dispatcher
 # ------------------------------------------------------------------------------
 case "${1:-}" in
-    --cleanup|-c|--restore|-r)
-        cleanup_kernel
-        ;;
-    --status|-s)
-        show_status
-        ;;
-    --autotie-start)
-        autotie_start "$@"
-        ;;
-    --autotie-stop)
-        autotie_stop
-        ;;
-    --wrap-cmd)
-        autotie_wrap "$@"
-        ;;
-    *)
-        configure_kernel
-        ;;
+    --cleanup|-c|--restore|-r) cleanup_kernel ;;
+    --autotie-start)           autotie_start ;;
+    --autotie-stop)            autotie_stop ;;
+    "")                        configure_kernel ;;
+    *)                         echo "Error: Unknown option '$1'" >&2; show_help >&2; exit 1 ;;
 esac

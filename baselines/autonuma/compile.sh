@@ -53,7 +53,6 @@ fi
 # ------------------------------------------------------------------------------
 # 1. Kernel Naming & Certificate Key Fixes
 scripts/config --set-str CONFIG_LOCALVERSION "-AutoNUMA"
-scripts/config --disable CONFIG_LOCALVERSION_AUTO
 scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
 scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
 
