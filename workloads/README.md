@@ -27,7 +27,7 @@ The workloads cover diverse memory access behaviors under tiered memory:
 - **Heterogeneous Real-World Compute**: Large scientific & engineering working sets (`spec2026_*`).
 
 Workloads run across a 2-node emulated tiered-memory topology configured by [`setup_machine.sh`](scripts/setup_machine.sh) and GRUB `memmap=`:
-- **Node 0 (Fast Tier / Local DRAM)**: Capacity constrained via `memmap=<reserved>G!<fast>G`, Pkg 0 uncore locked to **2.5 GHz**, Socket 0 cores clamped to **3.0 GHz** (`performance` governor, `min=max`).
+- **Node 0 (Fast Tier / Local DRAM)**: `256 GiB` (`4 × 64 GiB`, 4-way interleaved), capacity constrained via `memmap=<256-fast>G!<fast+2>G` (accounting for the `2 GiB` `[2G, 4G)` PCIe/MMIO hole so `Zone Normal` stays contiguous up to Node 1 at `258G`), Pkg 0 uncore locked to **2.5 GHz**, Socket 0 cores clamped to **3.0 GHz** (`performance` governor, `min=max`).
 - **Node 1 (Slow Tier / Emulated CXL)**: Pkg 1 uncore locked to **1.3 GHz** (before Socket 1 CPUs `32..63` are offlined) to emulate CXL-class remote latency (~185–200 ns).
 
 ---
@@ -57,7 +57,7 @@ Centralized in [`scripts/cpu_config.sh`](scripts/cpu_config.sh) (Socket 0 = 32 p
 | Workload | Category | License / Type | Source Repository | Configured RSS |
 | :--- | :--- | :--- | :--- | :--- |
 | **GAPBS** | Graph Analytics | Open Source (BSD-3-Clause) | [github.com/sbeamer/gapbs](https://github.com/sbeamer/gapbs) | 12 – 38 GiB |
-| **Silo** | In-Memory OLTP DB | Open Source (MIT) | [github.com/stephentu/silo](https://github.com/stephentu/silo) | 15 – 40 GiB |
+| **Silo** | In-Memory OLTP DB | Open Source (MIT) | [github.com/stephentu/silo](https://github.com/stephentu/silo) | 20 – 40 GiB |
 | **Redis** | Key-Value Store | Open Source (BSD-3-Clause) | [github.com/redis/redis](https://github.com/redis/redis) | ~26 GiB |
 | **STREAM** | Memory Bandwidth | Open Source (Custom) | [github.com/jeffhammond/STREAM](https://github.com/jeffhammond/STREAM) | ~18 GiB |
 | **XSBench** | Monte Carlo Transport | Open Source (MIT) | [github.com/ANL-CESAR/XSBench](https://github.com/ANL-CESAR/XSBench) | ~18 GiB |
@@ -71,11 +71,11 @@ Centralized in [`scripts/cpu_config.sh`](scripts/cpu_config.sh) (Socket 0 = 32 p
 ### GAPBS (`gapbs_<algo>_<dataset>`)
 - **Algorithms**: `pr` (PageRank), `bc` (Betweenness Centrality), `cc` (Connected Components), `bfs` (Breadth-First Search), `sssp` (Single-Source Shortest Paths), `tc` (Triangle Counting).
 - **Datasets**: `kron` ($2^{27}$ vertices), `urand` ($2^{27}$ vertices), `twitter`, `web`, `road`.
-- **Graph Cache Reuse**: `run_workloads.sh` preloads graph files into Node 1 via `vmtouch` and reuses resident Node 1 pagecache across back-to-back GAPBS runs sharing the same graph.
+- **Graph Preload**: `run_workloads.sh` drops caches before and after each run and preloads graph files onto Node 1 via `vmtouch` before workload execution.
 
 ### Silo (`silo_tpcc`, `silo_ycsb`, `silo_queue`, `silo_bid`, `silo_encstress`)
 - Built from upstream `stephentu/silo` + Masstree submodule (`NMAXCORES=512`).
-- `silo_tpcc` runs with `--num-threads 24 --scale-factor 150 --parallel-loading --runtime 180` (453 loader threads + 24 aligned workers ≤ 512 core IDs).
+- `silo_tpcc` runs with `--num-threads 24 --scale-factor 50 --parallel-loading --runtime 25` (`~6.1 GiB` initial DB + `~13 GiB` runtime delta ≈ `~20 GiB` peak RSS; configurable via `SILO_TPCC_SCALE_FACTOR` and `SILO_TPCC_RUNTIME`).
 - `silo_ycsb` runs with `--num-threads 24 --scale-factor 240000 --parallel-loading --runtime 600`.
 
 ### Redis (`redis`)
@@ -94,8 +94,31 @@ Centralized in [`scripts/cpu_config.sh`](scripts/cpu_config.sh) (Socket 0 = 32 p
 > [!WARNING]
 > Due to licensing restrictions, `spec2026` and `mlc` cannot be redistributed in this repository.
 
-- **SPEC CPU 2026 (`spec2026_<bench>`)**: Install from `cpu2026-1.0.1.iso` into `workloads/spec2026/`. Compiled and executed via [`scripts/gcc-linux-x86.cfg`](scripts/gcc-linux-x86.cfg) (`ignore_errors = 0`, 24 OpenMP threads / copies). Primary SPECspeed targets: `spec2026_820.cloverleaf_s`, `spec2026_865.roms_s`, `spec2026_849.fotonik3d_s`, `spec2026_881.neutron_s`.
+- **SPEC CPU 2026 (`spec2026_<bench>`)**: Compiled and executed via [`scripts/gcc-linux-x86.cfg`](scripts/gcc-linux-x86.cfg) (`ignore_errors = 0`, 24 OpenMP threads / copies). Primary SPECspeed targets: `spec2026_820.cloverleaf_s`, `spec2026_865.roms_s`, `spec2026_849.fotonik3d_s`, `spec2026_881.neutron_s`.
 - **Intel MLC (`mlc`)**: Used for hardware latency/bandwidth validation of the Node 0 / Node 1 uncore setup.
+
+### Installing SPEC CPU 2026 from ISO
+
+Place your licensed `cpu2026-1.0.1.iso` in `workloads/` and install it into an empty `workloads/spec2026/` directory (do **not** extract the ISO directly into `workloads/spec2026/`, as SPEC's `install.sh` requires separate source and destination paths):
+
+```bash
+# 1. Install required C/C++/Fortran compilers
+sudo apt-get update && sudo apt-get install -y build-essential gfortran
+
+# 2. Mount the ISO read-only and run the non-interactive SPEC installer
+cd workloads
+mkdir -p spec2026 /tmp/spec2026_iso
+sudo mount -o loop,ro cpu2026-1.0.1.iso /tmp/spec2026_iso
+/tmp/spec2026_iso/install.sh -f -d "$(pwd)/spec2026"
+
+# 3. Unmount the ISO
+sudo umount /tmp/spec2026_iso
+rmdir /tmp/spec2026_iso
+
+# 4. Verify SPEC tools and pre-build the configured benchmarks
+(cd spec2026 && source shrc && runcpu --version)
+sudo ./scripts/setup_workloads.sh spec2026
+```
 
 ---
 
@@ -110,6 +133,7 @@ sudo ./workloads/scripts/setup_workloads.sh silo
 sudo ./workloads/scripts/setup_workloads.sh redis
 sudo ./workloads/scripts/setup_workloads.sh xsbench
 sudo ./workloads/scripts/setup_workloads.sh stream
+sudo ./workloads/scripts/setup_workloads.sh spec2026
 sudo ./workloads/scripts/setup_workloads.sh all
 
 # Pre-build only the benchmarks listed for a regression run
@@ -145,7 +169,7 @@ sudo ./workloads/scripts/run_workloads.sh spec2026_820.cloverleaf_s
 
 # Run with explicit tier ratio, THP mode, and prefetch parameters
 sudo TIER_RATIO=1:8 THP_MODE=always PREFETCH_ADAPTIVE=1 PREFETCH_NAIVE=1 \
-     PREFETCH_MIN_DISTANCE=min0_max6 PREFETCH_HINT=0 \
+     PREFETCH_MIN_DISTANCE=0 PREFETCH_MAX_DISTANCE=6 PREFETCH_HINT=0 \
      ./workloads/scripts/run_workloads.sh gapbs_bc_kron
 ```
 
@@ -153,23 +177,28 @@ sudo TIER_RATIO=1:8 THP_MODE=always PREFETCH_ADAPTIVE=1 PREFETCH_NAIVE=1 \
 
 ## 8. Memory Footprint (RSS) & Tier Ratios
 
-Fast-tier Node 0 size is computed in [`baselines/scripts/manage_kernels.sh`](../baselines/scripts/manage_kernels.sh) from calibrated RSS (`get_rss`) and ratio `F:S`:
+Fast-tier Node 0 size is computed in [`baselines/scripts/manage_kernels.sh`](../baselines/scripts/manage_kernels.sh) from calibrated RSS (`get_rss`) and ratio `F:S` (Node 0 = `256 GiB` across `[0, 2G)` + `[4G, 258G)`; Node 1 starts at `258G`):
 
 $$\text{FastTier (GiB)} = \text{round}\left(\frac{\text{RSS} \times F}{F + S} + \text{OS\_HEADROOM}\right), \quad \text{OS\_HEADROOM} = 3\text{ GiB}$$
 
+$$\texttt{memmap} = (256 - \text{FastTier})\texttt{G!}(\text{FastTier} + 2)\texttt{G}$$
+
 Within-1 GiB peers are snapped in `get_rss()` (preserving original measured values in comments) to share identical `memmap` boots across ratios:
 
-| Workload Target | Configured RSS (Measured) | `1:16` `memmap` | `1:8` `memmap` | `1:4` `memmap` |
-| :--- | :--- | :--- | :--- | :--- |
-| `gapbs_{pr,bfs,cc}_{kron,urand}` | 18 GiB | `44G!4G` | `43G!5G` | `41G!7G` |
-| `gapbs_bc_kron` | 18 GiB (19 GiB) | `44G!4G` | `43G!5G` | `41G!7G` |
-| `gapbs_bc_urand`, `silo_tpcc` | 20 GiB | `44G!4G` | `43G!5G` | `41G!7G` |
-| `spec2026_820.cloverleaf_s` | 22 GiB | `44G!4G` | `43G!5G` | `41G!7G` |
-| `spec2026_865.roms_s` | 22 GiB (23 GiB) | `44G!4G` | `43G!5G` | `41G!7G` |
-| `redis` | 26 GiB | `43G!5G` | `42G!6G` | `40G!8G` |
-| `gapbs_sssp_kron` / `gapbs_sssp_urand` | 34 / 36 GiB | `43G!5G` | `41G!7G` | `38G!10G` |
-| `gapbs_tc_kron` / `silo_ycsb` | 38 / 40 GiB | `43G!5G` | `41G!7G` | `37G!11G` |
-| `spec2026_849.fotonik3d_s` / `881.neutron_s` | 49 GiB (48 / 49 GiB) | `42G!6G` | `40G!8G` | `35G!13G` |
+| Workload Target | Configured RSS (Measured) | `1:16` `memmap` | `1:8` `memmap` | `1:4` `memmap` | `1:2` `memmap` | `1:1` `memmap` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `gapbs_{pr,bfs,cc}_{kron,urand}` | 18 GiB | `252G!6G` | `251G!7G` | `249G!9G` | `247G!11G` | `244G!14G` |
+| `gapbs_bc_kron` | 18 GiB (19 GiB) | `252G!6G` | `251G!7G` | `249G!9G` | `247G!11G` | `244G!14G` |
+| `gapbs_bc_urand` | 20 GiB | `252G!6G` | `251G!7G` | `249G!9G` | `246G!12G` | `243G!15G` |
+| `silo_tpcc` | 20 GiB (~19–20 GiB) | `252G!6G` | `251G!7G` | `249G!9G` | `246G!12G` | `243G!15G` |
+| `spec2026_820.cloverleaf_s` | 22 GiB | `252G!6G` | `251G!7G` | `249G!9G` | `246G!12G` | `242G!16G` |
+| `spec2026_865.roms_s` | 22 GiB (23 GiB) | `252G!6G` | `251G!7G` | `249G!9G` | `246G!12G` | `242G!16G` |
+| `redis` | 26 GiB | `251G!7G` | `250G!8G` | `248G!10G` | `244G!14G` | `240G!18G` |
+| `gapbs_sssp_kron` | 34 GiB | `251G!7G` | `249G!9G` | `246G!12G` | `242G!16G` | `236G!22G` |
+| `gapbs_sssp_urand` | 36 GiB | `251G!7G` | `249G!9G` | `246G!12G` | `241G!17G` | `235G!23G` |
+| `gapbs_tc_kron` | 38 GiB | `251G!7G` | `249G!9G` | `245G!13G` | `240G!18G` | `234G!24G` |
+| `silo_ycsb` | 40 GiB | `251G!7G` | `249G!9G` | `245G!13G` | `240G!18G` | `233G!25G` |
+| `spec2026_849.fotonik3d_s` / `881.neutron_s` | 49 GiB (48 / 49 GiB) | `250G!8G` | `248G!10G` | `243G!15G` | `237G!21G` | `228G!30G` |
 
 ---
 

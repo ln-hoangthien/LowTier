@@ -112,6 +112,22 @@ LowTier/
 
 ---
 
+## System Packages & Dependencies
+
+Tested on **Ubuntu 26.04.1 LTS** (base distro kernel `7.0.0-44-generic`). All baseline kernel scripts compile kernels and out-of-tree modules natively on the host using **`gcc-11`**.
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+    build-essential gcc-11 g++-11 gfortran git bc flex bison \
+    libelf-dev libssl-dev libzstd-dev zstd lz4 dwarves cpio kmod rsync \
+    libdb5.3++-dev libnuma-dev libjemalloc-dev libaio-dev zlib1g-dev libdw-dev gawk \
+    autoconf automake libtool \
+    numactl vmtouch time psmisc python3 bpftrace kdump-tools \
+    linux-tools-common "linux-tools-$(uname -r)"
+```
+
+---
+
 ## Getting Started
 
 ### 1. Initialize the Environment
@@ -184,7 +200,7 @@ sudo run_workloads.sh spec2026_820.cloverleaf_s
 
 # Run with explicit tier ratio, THP mode, and prefetch parameters
 sudo TIER_RATIO=1:8 THP_MODE=madvise PREFETCH_ADAPTIVE=1 PREFETCH_NAIVE=1 \
-     PREFETCH_MIN_DISTANCE=min0_max6 PREFETCH_HINT=0 \
+     PREFETCH_MIN_DISTANCE=0 PREFETCH_MAX_DISTANCE=6 PREFETCH_HINT=0 \
      run_workloads.sh gapbs_bc_kron
 ```
 
