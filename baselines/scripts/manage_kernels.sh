@@ -461,6 +461,7 @@ main() {
     case "${1:-}" in
         ""|-h|--help|help) show_help; exit 0 ;;
         resolve_memmap)    resolve_memmap "${2:-gapbs_bc_kron}" "${3:-1:1}"; exit 0 ;;
+        get_kernel_meta)   get_kernel_meta "${2:-}"; exit 0 ;;
     esac
 
     if [ "$EUID" -ne 0 ]; then

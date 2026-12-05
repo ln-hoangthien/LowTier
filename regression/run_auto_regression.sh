@@ -26,19 +26,14 @@ RERUN_LOG_FILE="${SCRIPT_DIR}/failed_reruns.sh"
 RUN_WORKLOADS="${ROOT_DIR}/workloads/scripts/run_workloads.sh"
 SETUP_WORKLOADS="${ROOT_DIR}/workloads/scripts/setup_workloads.sh"
 SETUP_MACHINE="${ROOT_DIR}/workloads/scripts/setup_machine.sh"
+MANAGE_KERNELS="${ROOT_DIR}/baselines/scripts/manage_kernels.sh"
 
-# Formatting Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m'
+source "${ROOT_DIR}/workloads/scripts/common.sh"
 
 # Guard root check when script is executed directly vs sourced
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     ACTION="${1:-start}"
-    if [[ "$ACTION" != "status" && "$ACTION" != "check" && "$ACTION" != "-h" && "$ACTION" != "--help" && "$ACTION" != "help" ]]; then
+    if [[ "$ACTION" != "status" && "$ACTION" != "-h" && "$ACTION" != "--help" && "$ACTION" != "help" ]]; then
         if [ "$EUID" -ne 0 ]; then
             echo -e "${YELLOW}Notice: Root privileges are required to manage GRUB, reboots, and services.${NC}"
             exec sudo env PATH="$PATH" ROOT_DIR="$ROOT_DIR" bash "$0" "$@"
@@ -101,107 +96,33 @@ is_prefetch_kernel() {
 # ------------------------------------------------------------------------------
 resolve_memmap() {
     local bench="$1" ratio="${2:-1:1}"
-    bash "${ROOT_DIR}/baselines/scripts/manage_kernels.sh" resolve_memmap "$bench" "$ratio"
+    bash "$MANAGE_KERNELS" resolve_memmap "$bench" "$ratio"
 }
 
 # ------------------------------------------------------------------------------
-# Match target kernel alias against uname or vmlinuz release string
+# Resolve kernel metadata ("kdir|kernel_release|display_name") from manage_kernels.sh
 # ------------------------------------------------------------------------------
-matches_kernel_target() {
-    local target="$1"
-    local k_str="${2,,}"
-    case "$target" in
-        generic)
-            [[ "$k_str" =~ generic ]]
-            ;;
-        autonuma-prefetch)
-            [[ "$k_str" =~ autonuma && "$k_str" =~ prefetch ]]
-            ;;
-        autonuma)
-            [[ "$k_str" =~ autonuma && ! "$k_str" =~ prefetch ]]
-            ;;
-        memtis-prefetch)
-            [[ "$k_str" =~ memtis && "$k_str" =~ prefetch ]]
-            ;;
-        memtis)
-            [[ "$k_str" =~ memtis && ! "$k_str" =~ prefetch ]]
-            ;;
-        nomad-alto-prefetch)
-            [[ "$k_str" =~ nomad && "$k_str" =~ alto && "$k_str" =~ prefetch ]]
-            ;;
-        nomad-prefetch)
-            [[ "$k_str" =~ nomad && ! "$k_str" =~ alto && "$k_str" =~ prefetch ]]
-            ;;
-        nomad-alto-noinline)
-            [[ "$k_str" =~ nomad && "$k_str" =~ alto && "$k_str" =~ noinline ]]
-            ;;
-        nomad-noinline)
-            [[ "$k_str" =~ nomad && ! "$k_str" =~ alto && "$k_str" =~ noinline ]]
-            ;;
-        nomad-alto)
-            [[ "$k_str" =~ nomad && "$k_str" =~ alto && ! "$k_str" =~ noinline && ! "$k_str" =~ prefetch ]]
-            ;;
-        nomad)
-            [[ "$k_str" =~ nomad && ! "$k_str" =~ alto && ! "$k_str" =~ noinline && ! "$k_str" =~ prefetch ]]
-            ;;
-        colloid-tpp-alto-prefetch)
-            [[ "$k_str" =~ colloid && "$k_str" =~ alto && "$k_str" =~ prefetch ]]
-            ;;
-        colloid-tpp-prefetch)
-            [[ "$k_str" =~ colloid && ! "$k_str" =~ alto && "$k_str" =~ prefetch ]]
-            ;;
-        colloid-tpp-alto|colloid-alto)
-            [[ "$k_str" =~ colloid && "$k_str" =~ alto && ! "$k_str" =~ prefetch ]]
-            ;;
-        colloid-tpp|colloid)
-            [[ "$k_str" =~ colloid && ! "$k_str" =~ alto && ! "$k_str" =~ prefetch ]]
-            ;;
-        pact-prefetch-batch)
-            [[ "$k_str" =~ prefetch-batch || "$k_str" =~ prefetch.*batch ]]
-            ;;
-        pact-prefetch)
-            [[ "$k_str" =~ pact && "$k_str" =~ prefetch && ! "$k_str" =~ batch ]]
-            ;;
-        pact)
-            [[ "$k_str" =~ pact && ! "$k_str" =~ prefetch ]]
-            ;;
-        hybridtier-prefetch)
-            [[ "$k_str" =~ hybridtier && "$k_str" =~ prefetch ]]
-            ;;
-        hybridtier)
-            [[ "$k_str" =~ hybridtier && ! "$k_str" =~ prefetch ]]
-            ;;
-        tpp-prefetch)
-            [[ "$k_str" =~ tpp && ! "$k_str" =~ colloid && "$k_str" =~ prefetch ]]
-            ;;
-        tpp)
-            [[ "$k_str" =~ tpp && ! "$k_str" =~ colloid && ! "$k_str" =~ prefetch ]]
-            ;;
-        *)
-            [[ "$k_str" =~ ${target,,} ]]
-            ;;
-    esac
+get_kernel_meta() {
+    bash "$MANAGE_KERNELS" get_kernel_meta "$1"
 }
 
 # ------------------------------------------------------------------------------
 # Check if compiled kernel binary exists in baseline source tree
 # ------------------------------------------------------------------------------
 is_kernel_ready() {
-    local target="$1"
+    local target="$1" kdir krelease name
     [ "$target" == "generic" ] && return 0
 
-    local base_target="${target%-prefetch}"
-    base_target="${base_target%-batch}"
-    local kdir="${ROOT_DIR}/baselines/${base_target}/linux"
-    [ -d "$kdir" ] || return 1
+    IFS='|' read -r kdir krelease name <<< "$(get_kernel_meta "$target")"
+    [ -n "$kdir" ] && [ -d "$kdir" ] || return 1
     ([ -f "$kdir/arch/x86/boot/bzImage" ] || [ -f "$kdir/vmlinux" ]) || return 1
 
     # Verify the compiled binary in the source tree actually matches target
     if [ -f "$kdir/.config" ]; then
         local krel
         krel=$(make -s -C "$kdir" kernelrelease 2>/dev/null || true)
-        [ -n "$krel" ] && matches_kernel_target "$target" "$krel" && return 0
-        return 1
+        [ -n "$krel" ] && [ "$krel" == "$krelease" ]
+        return
     fi
     return 0
 }
@@ -210,18 +131,26 @@ is_kernel_ready() {
 # Check if current running kernel matches target kernel alias
 # ------------------------------------------------------------------------------
 is_kernel_running() {
-    matches_kernel_target "$1" "$(uname -r)"
+    local target="$1" kdir krelease name
+    if [ "$target" == "generic" ]; then
+        [[ "$(uname -r)" == *generic* ]]
+        return
+    fi
+    IFS='|' read -r kdir krelease name <<< "$(get_kernel_meta "$target")"
+    [ -n "$krelease" ] && [ "$(uname -r)" == "$krelease" ]
 }
 
 # ------------------------------------------------------------------------------
 # Check if kernel image is installed in /boot
 # ------------------------------------------------------------------------------
 is_kernel_installed() {
-    local target="$1"
-    for vmlinuz in /boot/vmlinuz-*; do
-        [ -f "$vmlinuz" ] && matches_kernel_target "$target" "$(basename "$vmlinuz")" && return 0
-    done
-    return 1
+    local target="$1" kdir krelease name
+    if [ "$target" == "generic" ]; then
+        compgen -G "/boot/vmlinuz-*-generic" >/dev/null
+        return
+    fi
+    IFS='|' read -r kdir krelease name <<< "$(get_kernel_meta "$target")"
+    [ -n "$krelease" ] && [ -f "/boot/vmlinuz-${krelease}" ]
 }
 
 # ------------------------------------------------------------------------------
@@ -230,7 +159,7 @@ is_kernel_installed() {
 is_target_and_memmap_running() {
     local target_kernel="$1" target_memmap="$2"
     is_kernel_running "$target_kernel" || return 1
-    if [ -n "$target_memmap" ] && ! grep -qE "(^|[[:space:]])${target_memmap}([[:space:]]|$)" /proc/cmdline; then
+    if [ -n "$target_memmap" ] && ! tr ' ' '\n' < /proc/cmdline | grep -qxF -- "$target_memmap"; then
         return 1
     fi
     return 0
@@ -288,18 +217,19 @@ load_targets() {
     KERNELS=()
     PREFETCH_DISTANCES=()
     PREFETCH_BOUNDS=()
-    PREFETCH_MAX_DISTANCES=()
     PREFETCH_ADAPTIVE_MODES=()
     PREFETCH_HINTS=()
     PREFETCH_NAIVE_MODES=()
     THP_MODES=()
+    local env_reboot_every="${REBOOT_EVERY_STEPS:-}"
     # shellcheck source=/dev/null
     source "$REGRESSION_LIST"
+    REBOOT_EVERY_STEPS="${env_reboot_every:-${REBOOT_EVERY_STEPS:-18}}"
     read -ra TIER_RATIOS <<< "${TIER_RATIOS[*]:-}"
     read -ra BENCHMARKS <<< "${BENCHMARKS[*]:-}"
     read -ra KERNELS <<< "${KERNELS[*]:-}"
     read -ra PREFETCH_DISTANCES <<< "${PREFETCH_DISTANCES[*]:-}"
-    read -ra PREFETCH_BOUNDS <<< "${PREFETCH_BOUNDS[*]:-${PREFETCH_MAX_DISTANCES[*]:-}}"
+    read -ra PREFETCH_BOUNDS <<< "${PREFETCH_BOUNDS[*]:-}"
     read -ra PREFETCH_ADAPTIVE_MODES <<< "${PREFETCH_ADAPTIVE_MODES[*]:-}"
     read -ra PREFETCH_HINTS <<< "${PREFETCH_HINTS[*]:-}"
     read -ra PREFETCH_NAIVE_MODES <<< "${PREFETCH_NAIVE_MODES[*]:-}"
@@ -341,11 +271,10 @@ load_targets() {
             done
         done
     done
-    [ ${#prefetch_configs[@]} -eq 0 ] && prefetch_configs+=("1|||0|0")
 
     # Execution matrix: Kernel -> Ratio -> Benchmark -> THP -> PrefetchConfig
-    # Grouping benchmarks under the same (Kernel, Ratio) lets GAPBS workloads sharing the
-    # same memmap & graph (e.g. pr/bfs/bc/cc on kron.sg) stay on one boot and reuse vmtouch.
+    # Grouping benchmarks under the same (Kernel, Ratio) lets workloads sharing the
+    # same memmap (e.g. pr/bfs/bc/cc on kron.sg) stay on one boot without rebooting.
     TARGET_ITEMS=()
     for k in "${KERNELS[@]}"; do
         local configs=()
@@ -376,6 +305,9 @@ print_regression_config() {
     echo -e " Benchmarks         : ${BENCHMARKS[*]}"
     echo -e " Tier Ratios        : ${TIER_RATIOS[*]}"
     echo -e " THP Modes          : ${THP_MODES[*]}"
+    if [ "${REBOOT_EVERY_STEPS:-0}" -gt 0 ] 2>/dev/null; then
+        echo -e " Periodic Reboot    : every ${REBOOT_EVERY_STEPS} steps"
+    fi
 
     local has_prefetch=0
     for k in "${KERNELS[@]}"; do
@@ -400,6 +332,19 @@ print_regression_config() {
 }
 
 # ------------------------------------------------------------------------------
+# Immediate SysRq reboot (bypasses systemd/RCU teardown when a kthread is stuck)
+# ------------------------------------------------------------------------------
+force_sysrq_reboot() {
+    timeout 5 sync 2>/dev/null || true
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo s > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 1
+    echo u > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 1
+    echo b > /proc/sysrq-trigger 2>/dev/null || reboot -f
+}
+
+# ------------------------------------------------------------------------------
 # Update GRUB default boot entry to target kernel and trigger system reboot
 # ------------------------------------------------------------------------------
 switch_kernel_and_reboot() {
@@ -408,7 +353,6 @@ switch_kernel_and_reboot() {
     log "${BLUE} Switching to: '${target_kernel}' with ${target_memmap} ${NC}"
     log "${BLUE}================================================================================${NC}"
 
-    local MANAGE_KERNELS="${ROOT_DIR}/baselines/scripts/manage_kernels.sh"
     if is_kernel_installed "$target_kernel"; then
         log "${GREEN}[*] Kernel '${target_kernel}' found in /boot. Updating GRUB default...${NC}"
         bash "$MANAGE_KERNELS" "$target_kernel" update_grub --memmap "$target_memmap" --reboot
@@ -424,7 +368,48 @@ switch_kernel_and_reboot() {
     # Fallback reboot in case manage_kernels.sh returned without rebooting
     sleep 2
     log "${YELLOW}[*] Triggering system reboot...${NC}"
-    reboot
+    systemctl reboot -i || reboot
+}
+
+# ------------------------------------------------------------------------------
+# Parse shorthand distance/bound tokens (e.g. p5_d2, 5:2, min0_max6, 0:6, or
+# plain integers) into numeric PREFETCH_* values for run_workloads.sh
+# ------------------------------------------------------------------------------
+parse_prefetch_params() {
+    local dist="${1:-}" bound="${2:-}" hint="${3:-0}"
+    PREFETCH_P_PROM=""
+    PREFETCH_P_DEM=""
+    PREFETCH_P_MIN=""
+    PREFETCH_P_MAX=""
+    PREFETCH_P_HINT="${hint}"
+
+    if [ -n "${dist}" ]; then
+        if [[ "${dist}" =~ ^p([0-9]+)_d([0-9]+)(_h([0-9]+)|_hint([0-9]+))?$ || "${dist}" =~ ^([0-9]+):([0-9]+)$ ]]; then
+            PREFETCH_P_PROM="${BASH_REMATCH[1]}"
+            PREFETCH_P_DEM="${BASH_REMATCH[2]}"
+            [ -n "${BASH_REMATCH[4]:-}" ] && PREFETCH_P_HINT="${BASH_REMATCH[4]}"
+            [ -n "${BASH_REMATCH[5]:-}" ] && PREFETCH_P_HINT="${BASH_REMATCH[5]}"
+        elif [[ "${dist}" =~ ^[0-9]+$ ]]; then
+            PREFETCH_P_PROM="${dist}"
+            PREFETCH_P_DEM="${dist}"
+        else
+            log "${RED}[ERROR] Invalid PREFETCH_DISTANCES entry: '${dist}' (expected p<prom>_d<dem>, <prom>:<dem>, or integer)${NC}" >&2
+            return 1
+        fi
+    fi
+
+    if [ -n "${bound}" ]; then
+        if [[ "${bound}" =~ ^min([0-9]+)_max([0-9]+)$ || "${bound}" =~ ^([0-9]+):([0-9]+)$ ]]; then
+            PREFETCH_P_MIN="${BASH_REMATCH[1]}"
+            PREFETCH_P_MAX="${BASH_REMATCH[2]}"
+        elif [[ "${bound}" =~ ^[0-9]+$ ]]; then
+            PREFETCH_P_MIN="1"
+            PREFETCH_P_MAX="${bound}"
+        else
+            log "${RED}[ERROR] Invalid PREFETCH_BOUNDS entry: '${bound}' (expected min<min>_max<max>, <min>:<max>, or integer)${NC}" >&2
+            return 1
+        fi
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -445,12 +430,17 @@ record_failed_rerun() {
 
     local env_vars="TIER_RATIO='${ratio}' THP_MODE='${thp}'"
     if is_prefetch_kernel "$kernel"; then
-        env_vars+=" PREFETCH_PROMOTE_DISTANCE='${dist}' PREFETCH_DEMOTE_DISTANCE='${dist}' PREFETCH_MIN_DISTANCE='${bound}' PREFETCH_ADAPTIVE='${adaptive}' PREFETCH_HINT='${hint}' PREFETCH_NAIVE='${naive}'"
+        parse_prefetch_params "${dist}" "${bound}" "${hint}"
+        [ -n "${PREFETCH_P_PROM}" ] && env_vars+=" PREFETCH_PROMOTE_DISTANCE='${PREFETCH_P_PROM}'"
+        [ -n "${PREFETCH_P_DEM}" ]  && env_vars+=" PREFETCH_DEMOTE_DISTANCE='${PREFETCH_P_DEM}'"
+        [ -n "${PREFETCH_P_MIN}" ]  && env_vars+=" PREFETCH_MIN_DISTANCE='${PREFETCH_P_MIN}'"
+        [ -n "${PREFETCH_P_MAX}" ]  && env_vars+=" PREFETCH_MAX_DISTANCE='${PREFETCH_P_MAX}'"
+        env_vars+=" PREFETCH_ADAPTIVE='${adaptive}' PREFETCH_HINT='${PREFETCH_P_HINT}' PREFETCH_NAIVE='${naive}'"
     fi
 
     {
         echo "# ${ts} Step $((step_idx + 1))/${total} | Reason: ${reason} | Kernel: ${kernel} | Memmap: ${memmap}"
-        echo "# Boot cmd: sudo bash '${ROOT_DIR}/baselines/scripts/manage_kernels.sh' '${kernel}' update_grub --memmap '${memmap}' --reboot"
+        echo "# Boot cmd: sudo bash '${MANAGE_KERNELS}' '${kernel}' update_grub --memmap '${memmap}' --reboot"
         echo "sudo ${env_vars} bash '${RUN_WORKLOADS}' '${bench}'"
         echo ""
     } >> "$RERUN_LOG_FILE"
@@ -464,26 +454,70 @@ record_failed_rerun() {
 run_target_benchmark() {
     local bench="$1" ratio="${2:-}" dist="${3:-}" adaptive="${4:-}" bound="${5:-}" thp="${6:-}" hint="${7:-0}" naive="${8:-0}" extra_flag="${9:-}"
 
+    parse_prefetch_params "${dist}" "${bound}" "${hint}" || return 1
+
     KEEP_MACHINE_CONFIG=1 \
     TIER_RATIO="${ratio}" \
     THP_MODE="${thp}" \
-    PREFETCH_PROMOTE_DISTANCE="${dist}" \
-    PREFETCH_DEMOTE_DISTANCE="${dist}" \
-    PREFETCH_MIN_DISTANCE="${bound}" \
+    PREFETCH_PROMOTE_DISTANCE="${PREFETCH_P_PROM}" \
+    PREFETCH_DEMOTE_DISTANCE="${PREFETCH_P_DEM}" \
+    PREFETCH_MIN_DISTANCE="${PREFETCH_P_MIN}" \
+    PREFETCH_MAX_DISTANCE="${PREFETCH_P_MAX}" \
     PREFETCH_ADAPTIVE="${adaptive}" \
-    PREFETCH_HINT="${hint}" \
+    PREFETCH_HINT="${PREFETCH_P_HINT}" \
     PREFETCH_NAIVE="${naive}" \
     bash "$RUN_WORKLOADS" ${extra_flag:+"$extra_flag"} "$bench"
+}
+
+# ------------------------------------------------------------------------------
+# Safely load regression state without shell-expanding values (e.g. memmap=252G$6G)
+# ------------------------------------------------------------------------------
+load_state() {
+    [ -f "$STATE_FILE" ] || return 1
+    local k v
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        [[ -z "$k" || "$k" == \#* ]] && continue
+        # Strip optional surrounding single or double quotes
+        v="${v#\'}" ; v="${v%\'}"
+        v="${v#\"}" ; v="${v%\"}"
+        printf -v "$k" '%s' "$v"
+    done < "$STATE_FILE"
+}
+
+# ------------------------------------------------------------------------------
+# Format prefetch & THP tags for step logs and status display
+# ------------------------------------------------------------------------------
+format_step_tags() {
+    local kernel="$1" dist="$2" adaptive="$3" bound="$4" thp="$5" hint="$6" naive="$7" sep="${8:- | }" kv="${9:-: }"
+    local out=""
+    if is_prefetch_kernel "$kernel"; then
+        [ "$naive" == "1" ] && out+="${sep}Engine${kv}Naive"
+        [ "$naive" == "0" ] && out+="${sep}Engine${kv}Deep-tune"
+        [ -n "$hint" ] && out+="${sep}Hint${kv}${hint}"
+        [ "$adaptive" == "1" ] && out+="${sep}Mode${kv}Adaptive"
+        [ "$adaptive" == "0" ] && out+="${sep}Mode${kv}Static"
+        [ -n "$dist" ] && out+="${sep}Distance${kv}${dist}"
+        [ -n "$bound" ] && out+="${sep}Bounds${kv}${bound}"
+    fi
+    [ -n "$thp" ] && out+="${sep}THP${kv}${thp}"
+    echo "$out"
 }
 
 # ------------------------------------------------------------------------------
 # Persist regression execution state to disk
 # ------------------------------------------------------------------------------
 save_state() {
-    local idx="$1" last_exec="${2:-}" exec_attempts="${3:-0}"
-    printf "CURRENT_INDEX=%s\nSTARTED_TIME=%s\nLAST_EXEC_INDEX=%s\nEXEC_ATTEMPTS=%s\n" \
-        "$idx" "${STARTED_TIME:-$(date +%s)}" "$last_exec" "$exec_attempts" > "$STATE_FILE"
-    sync
+    local idx="$1" last_exec="${2:-}" exec_attempts="${3:-0}" reboot_kernel="${4:-}" reboot_memmap="${5:-}" reboot_attempts="${6:-}"
+    {
+        printf "CURRENT_INDEX=%s\nSTARTED_TIME=%s\n" "$idx" "${STARTED_TIME:-$(date +%s)}"
+        if [ -n "$reboot_kernel" ]; then
+            printf "LAST_REBOOT_KERNEL=%s\nLAST_REBOOT_MEMMAP='%s'\nREBOOT_ATTEMPTS=%s\n" \
+                "$reboot_kernel" "$reboot_memmap" "${reboot_attempts:-1}"
+        else
+            printf "LAST_EXEC_INDEX=%s\nEXEC_ATTEMPTS=%s\n" "$last_exec" "$exec_attempts"
+        fi
+    } > "$STATE_FILE"
+    timeout 5 sync 2>/dev/null || true
 }
 
 # ------------------------------------------------------------------------------
@@ -494,12 +528,12 @@ execute_step() {
     [ ! -f "$STATE_FILE" ] && { log "${RED}No active regression state found. Exiting.${NC}"; exit 0; }
     enable_hang_auto_reboot
 
-    # shellcheck source=/dev/null
-    source "$STATE_FILE"
+    load_state
     local total="${#TARGET_ITEMS[@]}"
     local start_idx="${CURRENT_INDEX:-0}"
     local steps_run_this_boot=0
-    trap 'trap - INT TERM; restore_machine; exit 130' INT TERM
+    local bench_pid=""
+    trap 'trap - INT TERM; [ -n "${bench_pid:-}" ] && kill "${bench_pid}" 2>/dev/null || true; restore_machine; exit 130' INT TERM
 
     for ((idx = start_idx; idx < total; idx++)); do
         IFS='|' read -r CURRENT_KERNEL CURRENT_BENCHMARK CURRENT_RATIO CURRENT_DIST CURRENT_ADAPTIVE CURRENT_BOUND CURRENT_THP CURRENT_HINT CURRENT_NAIVE <<< "${TARGET_ITEMS[$idx]}"
@@ -507,6 +541,18 @@ execute_step() {
         CURRENT_HINT="${CURRENT_HINT:-0}"
         CURRENT_NAIVE="${CURRENT_NAIVE:-0}"
         CURRENT_MEMMAP=$(resolve_memmap "$CURRENT_BENCHMARK" "$CURRENT_RATIO")
+
+        # Force immediate SysRq reboot if a wedged kernel daemon (e.g. Memtis kmigraterd0)
+        # requested a reset: do this BEFORE update-grub / systemd reboot because a spinning
+        # kthread stalls RCU grace periods and deadlocks graceful shutdown or unmount.
+        if [ -f /run/lowtier_need_reboot ]; then
+            rm -f /run/lowtier_need_reboot
+            log "${YELLOW}[!] Kernel daemon reset requested (/run/lowtier_need_reboot). Forcing immediate SysRq reboot...${NC}"
+            save_state "$idx" "${LAST_EXEC_INDEX:-}" "${EXEC_ATTEMPTS:-0}"
+            trap - INT TERM
+            force_sysrq_reboot
+            return 0
+        fi
 
         # If current running system doesn't match required kernel and memmap, configure & reboot
         if ! is_target_and_memmap_running "$CURRENT_KERNEL" "$CURRENT_MEMMAP"; then
@@ -520,12 +566,8 @@ execute_step() {
                 exit 1
             fi
 
-            # Record reboot attempt in state file
-            echo "CURRENT_INDEX=${CURRENT_INDEX}" > "$STATE_FILE"
-            echo "STARTED_TIME=${STARTED_TIME:-$(date +%s)}" >> "$STATE_FILE"
-            echo "LAST_REBOOT_KERNEL=${CURRENT_KERNEL}" >> "$STATE_FILE"
-            echo "LAST_REBOOT_MEMMAP=${CURRENT_MEMMAP}" >> "$STATE_FILE"
-            echo "REBOOT_ATTEMPTS=${attempts}" >> "$STATE_FILE"
+            # Record reboot attempt in state file (single-quote memmap to prevent '$' expansion)
+            save_state "$idx" "" 0 "$CURRENT_KERNEL" "$CURRENT_MEMMAP" "$attempts"
 
             log "${YELLOW}[!] Current system does not match target '${CURRENT_KERNEL}' or ${CURRENT_MEMMAP} (Attempt ${attempts}/3).${NC}"
             trap - INT TERM
@@ -538,30 +580,32 @@ execute_step() {
         LAST_REBOOT_MEMMAP=""
         REBOOT_ATTEMPTS=0
 
-        # Reboot cleanly before next step if a daemon reset was requested or unreclaimable Node 0
-        # memory drifted above 3 GiB after a prior benchmark in this boot (never on a fresh boot)
+        # Reboot cleanly before next step on periodic step limit or Node 0 unreclaimable drift
+        # after a prior benchmark in this boot (never on a fresh boot)
         local reboot_reason=""
-        if [ -f /run/lowtier_need_reboot ]; then
-            rm -f /run/lowtier_need_reboot
-            reboot_reason="Kernel daemon reset requested (/run/lowtier_need_reboot). Rebooting for clean state..."
-        elif [ "${steps_run_this_boot}" -gt 0 ] && [ -f /sys/devices/system/node/node0/meminfo ]; then
-            local n0_unreclaim_kb
-            n0_unreclaim_kb=$(awk '
-                $3 == "MemTotal:"     { t = $4 }
-                $3 == "MemFree:"      { f = $4 }
-                $3 == "FilePages:"    { fp = $4 }
-                $3 == "SReclaimable:" { sr = $4 }
-                END { u = t - f - fp - sr; print (t > 0 && u > 0) ? u : 0 }
-            ' /sys/devices/system/node/node0/meminfo 2>/dev/null || echo 0)
-            if [ "${n0_unreclaim_kb}" -gt 3145728 ]; then
-                reboot_reason="Node 0 memory drift detected ($(( n0_unreclaim_kb / 1024 )) MiB unreclaimable > 3072 MiB). Rebooting for clean headroom..."
+        if [ "${steps_run_this_boot}" -gt 0 ]; then
+            local reboot_every="${REBOOT_EVERY_STEPS:-18}"
+            if [ "${reboot_every}" -gt 0 ] && [ "${steps_run_this_boot}" -ge "${reboot_every}" ]; then
+                reboot_reason="Periodic reboot reached (${steps_run_this_boot}/${reboot_every} steps completed in this boot). Rebooting for clean Node 0 headroom..."
+            elif [ -f /sys/devices/system/node/node0/meminfo ]; then
+                local n0_unreclaim_kb drift_limit_kb="${NODE0_DRIFT_LIMIT_KB:-1945600}" # 1,900 MiB
+                n0_unreclaim_kb=$(awk '
+                    $3 == "MemTotal:"     { t = $4 }
+                    $3 == "MemFree:"      { f = $4 }
+                    $3 == "FilePages:"    { fp = $4 }
+                    $3 == "SReclaimable:" { sr = $4 }
+                    END { u = t - f - fp - sr; print (t > 0 && u > 0) ? u : 0 }
+                ' /sys/devices/system/node/node0/meminfo 2>/dev/null || echo 0)
+                if [ "${n0_unreclaim_kb}" -gt "${drift_limit_kb}" ]; then
+                    reboot_reason="Node 0 memory drift detected ($(( n0_unreclaim_kb / 1024 )) MiB unreclaimable > $(( drift_limit_kb / 1024 )) MiB). Rebooting for clean headroom..."
+                fi
             fi
         fi
         if [ -n "${reboot_reason}" ]; then
             log "${YELLOW}[!] ${reboot_reason}${NC}"
             save_state "$idx" "${LAST_EXEC_INDEX:-}" "${EXEC_ATTEMPTS:-0}"
             trap - INT TERM
-            sleep 2 && reboot
+            sleep 2 && (systemctl reboot -i || reboot)
             return 0
         fi
 
@@ -585,9 +629,6 @@ execute_step() {
                 save_state "${CURRENT_INDEX}" "" 0
                 continue
             fi
-        fi
-
-        if [ "${last_exec_idx}" == "${idx}" ]; then
             exec_attempts=$((exec_attempts + 1))
         else
             exec_attempts=1
@@ -610,17 +651,8 @@ execute_step() {
         save_state "${idx}" "${LAST_EXEC_INDEX}" "${EXEC_ATTEMPTS}"
 
         # Build informative logging tag for prefetch and THP parameters
-        local dist_tag=""
-        if is_prefetch_kernel "$CURRENT_KERNEL"; then
-            [ "$CURRENT_NAIVE" == "1" ] && dist_tag+=" | Engine: Naive"
-            [ "$CURRENT_NAIVE" == "0" ] && dist_tag+=" | Engine: Deep-tune"
-            [ -n "$CURRENT_HINT" ] && dist_tag+=" | Hint: ${CURRENT_HINT}"
-            [ "$CURRENT_ADAPTIVE" == "1" ] && dist_tag+=" | Mode: Adaptive"
-            [ "$CURRENT_ADAPTIVE" == "0" ] && dist_tag+=" | Mode: Static"
-            [ -n "$CURRENT_DIST" ] && dist_tag+=" | Distance: ${CURRENT_DIST}"
-            [ -n "${CURRENT_BOUND:-}" ] && dist_tag+=" | Bounds: ${CURRENT_BOUND}"
-        fi
-        [ -n "$CURRENT_THP" ] && dist_tag+=" | THP: ${CURRENT_THP}"
+        local dist_tag
+        dist_tag="$(format_step_tags "$CURRENT_KERNEL" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "$CURRENT_THP" "$CURRENT_HINT" "$CURRENT_NAIVE")"
 
         log "${CYAN}================================================================================${NC}"
         log "${CYAN} [Step $((idx + 1))/${total}] Kernel: ${CURRENT_KERNEL} | Workload: ${CURRENT_BENCHMARK} | Ratio: ${CURRENT_RATIO}${dist_tag} (${CURRENT_MEMMAP}) [Attempt ${exec_attempts}/${max_exec_attempts}]${NC}"
@@ -630,10 +662,47 @@ execute_step() {
         log "Allowing system to settle for 10 seconds before starting benchmark..."
         sleep 10
 
-        # Execute targeted workload
+        # Execute targeted workload and watch its log so post-completion teardown hangs
+        # (e.g. D-state stall after "Workload completed") trigger an immediate SysRq reboot
+        local step_log=""
+        step_log=$(run_target_benchmark "$CURRENT_BENCHMARK" "$CURRENT_RATIO" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "${CURRENT_THP:-}" "${CURRENT_HINT}" "${CURRENT_NAIVE}" --get-log-path 2>/dev/null || true)
+        [ -n "${step_log}" ] && rm -f "${step_log}"
+
         log "${GREEN}Executing targeted benchmark: ${CURRENT_BENCHMARK} (Ratio: ${CURRENT_RATIO}${dist_tag})...${NC}"
         local bench_rc=0
-        run_target_benchmark "$CURRENT_BENCHMARK" "$CURRENT_RATIO" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "${CURRENT_THP:-}" "${CURRENT_HINT}" "${CURRENT_NAIVE}" || bench_rc=$?
+        run_target_benchmark "$CURRENT_BENCHMARK" "$CURRENT_RATIO" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "${CURRENT_THP:-}" "${CURRENT_HINT}" "${CURRENT_NAIVE}" &
+        local bench_pid=$!
+
+        local completed_at=0 post_complete_stalled=0
+        local post_complete_timeout="${POST_COMPLETE_TIMEOUT:-30}"
+        while kill -0 "${bench_pid}" 2>/dev/null; do
+            if [ "${completed_at}" -eq 0 ] && [ -n "${step_log}" ] && [ -f "${step_log}" ] && \
+               grep -qF "[+] Workload completed (" "${step_log}" 2>/dev/null; then
+                completed_at=$(date +%s)
+            elif [ "${completed_at}" -gt 0 ]; then
+                if [ $(( $(date +%s) - completed_at )) -ge "${post_complete_timeout}" ]; then
+                    post_complete_stalled=1
+                    break
+                fi
+            fi
+            sleep 2
+        done
+
+        if [ "${post_complete_stalled}" -eq 1 ]; then
+            log "${YELLOW}[!] Post-completion teardown stalled >${post_complete_timeout}s after 'Workload completed' in ${step_log}; saving progress and forcing immediate SysRq reboot...${NC}"
+            if ! grep -qF "[+] Workload completed (status=0)." "${step_log}" 2>/dev/null; then
+                record_failed_rerun "non-zero exit + teardown stall" "$idx" "$total" "$CURRENT_KERNEL" "$CURRENT_MEMMAP" "$CURRENT_BENCHMARK" "$CURRENT_RATIO" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "${CURRENT_THP:-}" "${CURRENT_HINT}" "${CURRENT_NAIVE}"
+            fi
+            CURRENT_INDEX=$((idx + 1))
+            LAST_EXEC_INDEX=""
+            EXEC_ATTEMPTS=0
+            save_state "${CURRENT_INDEX}" "" 0
+            trap - INT TERM
+            force_sysrq_reboot
+            return 0
+        fi
+
+        wait "${bench_pid}" || bench_rc=$?
         if [ "${bench_rc}" -ne 0 ]; then
             log "${RED}[WARNING] Benchmark ${CURRENT_BENCHMARK} exited with status ${bench_rc}${NC}"
             record_failed_rerun "exited with status ${bench_rc}" "$idx" "$total" "$CURRENT_KERNEL" "$CURRENT_MEMMAP" "$CURRENT_BENCHMARK" "$CURRENT_RATIO" "$CURRENT_DIST" "$CURRENT_ADAPTIVE" "${CURRENT_BOUND:-}" "${CURRENT_THP:-}" "${CURRENT_HINT}" "${CURRENT_NAIVE}"
@@ -674,14 +743,14 @@ start_regression() {
     print_regression_config
     echo -e "${CYAN}================================================================================${NC}"
 
-    # Always clean & pre-build configured benchmarks once before starting reboots
+    # Always clean & pre-build all benchmarks once before starting reboots
     ensure_cpus_online
-    log "${CYAN}Cleaning and pre-building configured benchmarks (${BENCHMARKS[*]})...${NC}"
-    bash "$SETUP_WORKLOADS" prebuild "${BENCHMARKS[@]}"
+    log "${CYAN}Cleaning and pre-building all benchmarks...${NC}"
+    bash "$SETUP_WORKLOADS" all
     log "${GREEN}Completed benchmark clean & pre-build.${NC}"
 
-    echo "CURRENT_INDEX=0" > "$STATE_FILE"
-    echo "STARTED_TIME=$(date +%s)" >> "$STATE_FILE"
+    STARTED_TIME=$(date +%s)
+    save_state 0
     install_service
     execute_step
 }
@@ -702,7 +771,7 @@ show_status() {
     echo -e " Total Steps        : ${total}"
     echo -e " Running Kernel     : $(uname -r)"
     echo -e " Active Cmdline     : $(grep -oE 'memmap=[^ ]+' /proc/cmdline 2>/dev/null || echo 'none')"
-    echo -e " Active THP Mode    : $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo "N/A")"
+    echo -e " Active THP Mode    : $(read_sysfs /sys/kernel/mm/transparent_hugepage/enabled || echo "N/A")"
     local svc_status="inactive"
     if [ -f "$SERVICE_FILE" ]; then
         svc_status="$(timeout 2 systemctl is-active "${SERVICE_NAME}" 2>/dev/null)" || svc_status="${svc_status:-inactive}"
@@ -712,31 +781,16 @@ show_status() {
     if [ ! -f "$STATE_FILE" ]; then
         echo -e "\n${YELLOW}No active regression in progress.${NC}"
     else
-        # shellcheck source=/dev/null
-        source "$STATE_FILE"
+        load_state
         local curr="${CURRENT_INDEX:-0}"
         if [ "$curr" -lt "$total" ]; then
             IFS='|' read -r k b r d a bound thp h naive <<< "${TARGET_ITEMS[$curr]}"
             local m
             m=$(resolve_memmap "$b" "$r")
             echo -e "\n Current Progress   : Step $((curr + 1)) of ${total}"
-            local mode_str=""
-            if is_prefetch_kernel "$k"; then
-                [ "$naive" == "1" ] && mode_str+=", Engine=Naive"
-                [ "$naive" == "0" ] && mode_str+=", Engine=Deep-tune"
-                [ -n "$h" ] && mode_str+=", Hint=${h}"
-                [ "$a" == "1" ] && mode_str+=", Mode=Adaptive"
-                [ "$a" == "0" ] && mode_str+=", Mode=Static"
-            fi
-            local d_info=""
-            if [ -n "$d" ] && is_prefetch_kernel "$k"; then
-                d_info=", Distance='${d}'"
-            fi
-            local bound_info=""
-            if [ -n "$bound" ] && is_prefetch_kernel "$k"; then
-                bound_info=", Bounds='${bound}'"
-            fi
-            echo -e " Active Target      : Kernel='${k}', Benchmark='${b}', Ratio='${r}'${mode_str}${d_info}${bound_info}${thp:+, THP=${thp}} (${m})"
+            local tag_str
+            tag_str="$(format_step_tags "$k" "$d" "$a" "$bound" "$thp" "$h" "$naive" ", " "=")"
+            echo -e " Active Target      : Kernel='${k}', Benchmark='${b}', Ratio='${r}'${tag_str} (${m})"
         else
             echo -e "\n Current Progress   : Completed all ${total} steps"
         fi
@@ -767,7 +821,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     ACTION="${1:-start}"
 
     case "$ACTION" in
-        start|run)
+        start)
             start_regression
             ;;
         resume)
@@ -777,10 +831,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             fi
             execute_step
             ;;
-        status|check)
+        status)
             show_status
             ;;
-        stop|abort|cancel)
+        stop|abort)
             abort_regression 0
             ;;
         reset)
