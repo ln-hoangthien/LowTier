@@ -114,7 +114,7 @@ resolve_output_paths() {
     TARGET_DIR="${TARGET_DIR:-${OUTPUT_DIR}/${KERNEL_VER}}"
 
     FILENAME_SUFFIX="${TARGET}${DATASET:+_${DATASET}}${RATIO_TAG:+_${RATIO_TAG}}"
-    if [[ "${KERNEL_VER,,}" == *prefetch* ]]; then
+    if [[ "${KERNEL_VER,,}" == *mace* || "${KERNEL_VER,,}" == *prefetch* ]]; then
         local adapt_tag="" engine_tag="_deeptune"
         [ "${PREFETCH_ADAPTIVE}" == "1" ] && adapt_tag="_min${PREFETCH_MIN_DISTANCE}_max${PREFETCH_MAX_DISTANCE}_adapt"
         [ "${PREFETCH_ADAPTIVE}" == "0" ] && adapt_tag="_static"

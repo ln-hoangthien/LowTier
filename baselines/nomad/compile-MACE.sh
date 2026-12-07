@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the Nomad baseline kernel: Linux v5.13-rc6 + nomad.patch.
+# Build the Nomad-MACE baseline kernel: Linux v5.13-rc6 + nomad.patch + nomad-MACE.patch.
 # Expects a Linux git checkout at ./linux (clone it there first; not bundled).
 set -euo pipefail
 
@@ -8,7 +8,7 @@ ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 NOMAD_DIR="${ROOT_DIR}/baselines/nomad"
 KERNEL_DIR="${NOMAD_DIR}/linux"
 LOGF="${NOMAD_DIR}/log"
-PATCHES=("${NOMAD_DIR}/nomad.patch" "${NOMAD_DIR}/nomad-prefetch.patch" "${NOMAD_DIR}/nomad-mig-stats.patch")
+PATCHES=("${NOMAD_DIR}/nomad.patch" "${NOMAD_DIR}/nomad-MACE.patch" "${NOMAD_DIR}/nomad-mig-stats.patch")
 
 [[ -d "$KERNEL_DIR" ]] || { echo "ERROR: kernel tree not found at $KERNEL_DIR"; exit 1; }
 
@@ -53,7 +53,7 @@ fi
 # Kernel Configuration Adjustments (scripts/config)
 # ------------------------------------------------------------------------------
 # 1. Kernel Naming & Certificate Key Fixes
-scripts/config --set-str CONFIG_LOCALVERSION "-Nomad-Prefetch"
+scripts/config --set-str CONFIG_LOCALVERSION "-Nomad-MACE"
 scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
 scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
 

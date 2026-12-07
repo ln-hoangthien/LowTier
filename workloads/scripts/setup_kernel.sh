@@ -306,7 +306,7 @@ configure_kernel() {
     fi
 
     # Rebuild tier-prefetch-mon only when missing or any source/header/Makefile changed
-    if [[ "${KERNEL_VER_LC}" == *prefetch* ]]; then
+    if [[ "${KERNEL_VER_LC}" == *mace* || "${KERNEL_VER_LC}" == *prefetch* ]]; then
         local mon_dir="${ROOT_DIR}/baselines/tier-prefetch-mon"
         local mon_bin="${mon_dir}/tier-prefetch-mon"
         if [ -d "${mon_dir}" ] && { [ ! -x "${mon_bin}" ] || [ -n "$(find "${mon_dir}" -maxdepth 1 \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) -newer "${mon_bin}" 2>/dev/null)" ]; }; then
@@ -520,7 +520,7 @@ autotie_start() {
     fi
 
     local is_prefetch=0 has_embedded_mon=0
-    [[ "${KERNEL_VER_LC}" == *prefetch* ]] && is_prefetch=1
+    [[ "${KERNEL_VER_LC}" == *mace* || "${KERNEL_VER_LC}" == *prefetch* ]] && is_prefetch=1
     if [ ${need_pact} -eq 1 ] && strings "${pact_bin}" 2>/dev/null | grep -q "prefetch_coro"; then
         has_embedded_mon=1
     elif [[ "${KERNEL_VER_LC}" == *hybridtier* ]]; then

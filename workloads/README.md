@@ -1,6 +1,6 @@
-# Workload Evaluation Suite
+# MACE Workload Evaluation Suite
 
-This directory contains the benchmark workloads, datasets, hardware/kernel configuration scripts, and zero-overhead telemetry tooling used to evaluate **adaptive page-migration prefetching** across all 9 tiered-memory baselines (**AutoNUMA**, **Memtis**, **Nomad**, **Nomad-Alto**, **TPP**, **Colloid-TPP**, **Colloid-TPP-Alto**, **PACT**, and **HybridTier**) and their `-prefetch` variants.
+This directory contains the benchmark workloads, datasets, hardware/kernel configuration scripts, and zero-overhead telemetry tooling used to evaluate **MACE: A Telemetry-Guided Adaptive Copy Engine for Tiered Memory Systems** across all 9 tiered-memory baselines (**AutoNUMA**, **Memtis**, **Nomad**, **Nomad-Alto**, **TPP**, **Colloid-TPP**, **Colloid-TPP-Alto**, **PACT**, and **HybridTier**) and their MACE (`-MACE`) variants.
 
 ---
 
@@ -167,8 +167,8 @@ sudo ./workloads/scripts/run_workloads.sh gapbs_pr_kron
 sudo ./workloads/scripts/run_workloads.sh silo_tpcc
 sudo ./workloads/scripts/run_workloads.sh spec2026_820.cloverleaf_s
 
-# Run with explicit tier ratio, THP mode, and prefetch parameters
-sudo TIER_RATIO=1:8 THP_MODE=always PREFETCH_ADAPTIVE=1 PREFETCH_NAIVE=1 \
+# Run with explicit tier ratio, THP mode, and MACE parameters
+sudo TIER_RATIO=1:8 THP_MODE=always PREFETCH_ADAPTIVE=1 \
      PREFETCH_MIN_DISTANCE=0 PREFETCH_MAX_DISTANCE=6 PREFETCH_HINT=0 \
      ./workloads/scripts/run_workloads.sh gapbs_bc_kron
 ```

@@ -1,25 +1,24 @@
-# LowTier: Adaptive Page-Migration Prefetching for Tiered Memory
-
-> **Naming Note:** *LowTier* is a legacy working name (to be renamed). The project now focuses exclusively on **adaptive software prefetching for page migration** (`page_prefetch`), evaluated uniformly across state-of-the-art Linux tiered-memory baselines.
+# MACE: A Telemetry-Guided Adaptive Copy Engine for Tiered Memory Systems
 
 ## Overview
 
-In tiered-memory systems (local fast DRAM + remote/CXL slow memory), physical page copying during promotion and demotion stalls on remote read latency and pollutes CPU caches. This repository provides a unified **in-kernel page-migration prefetching mechanism** paired with an **adaptive userspace pacing daemon**, along with automated kernel management, workload benchmarking, and multi-kernel regression tooling.
+In tiered-memory systems (local fast DRAM + remote/CXL slow memory), physical page copying during promotion and demotion stalls on remote read latency and pollutes CPU caches. **MACE** (**M**igration-**A**daptive **C**opy **E**ngine) is a policy-agnostic, telemetry-guided page-migration copy engine evaluated uniformly across state-of-the-art Linux tiered-memory baselines. It pairs an **in-kernel adaptive copy engine** (temporal ERMS and non-temporal AVX-512/AVX2 streaming stores with paced software prefetching) with a **userspace hardware-telemetry controller**, along with automated kernel management, workload benchmarking, and multi-kernel regression tooling.
 
 ### Core Components
 
-1. **Unified Kernel Page-Migration Prefetching (`baselines/*/*-prefetch.patch`)**
+1. **In-Kernel Adaptive Page-Migration Copy Engine (`baselines/*/*-MACE.patch`)**
    - Instruments the page-migration copy path across all 9 tiered-memory Linux baselines.
+   - Combines direction- and saturation-aware store paths (**AVX-512/AVX2 non-temporal stores** for cache-clean promotions and saturated demotions; **temporal ERMS** for unsaturated demotions) with paced software prefetching.
    - Controlled dynamically at runtime via `/sys/kernel/mm/page_prefetch/`:
-     - `enabled` (`0` / `1`): enable or disable migration prefetching.
-     - `naive` (`0` = **Deep-tune** two-wave pipelined copy with cross-folio lookahead; `1` = **Naive** fixed-ahead prefetch).
      - `adaptive` (`0` = static lookahead distance; `1` = dynamic pacing by `tier-prefetch-mon` / PACT).
      - `hint` (`0` = `NTA`, `1` = `L3`, `2` = `L2`, `3` = `L1`).
      - `promote_distance`, `demote_distance`, `min_distance`, `max_distance`: lookahead distances in cache lines.
+     - `promote_nt`, `demote_nt` (`0` = ERMS, `1` = AVX-512/AVX2 NT stores): 2 MB THP store-mode controls (with `demote_nt` switched dynamically under fast-tier saturation).
    - Paired with `*-mig-stats.patch` across all baselines to expose migration stall and copy-time counters (`MIG_WAIT_COUNT`, `MIG_WAIT_US`, `MIG_WAIT_HUGE_COUNT`, `MIG_WAIT_HUGE_US`, `MIG_COPY_NS`) in `/proc/vmstat`.
 
-2. **Adaptive Pacing Daemon ([`baselines/tier-prefetch-mon/`](baselines/tier-prefetch-mon/README.md))**
-   - Lightweight userspace PMU daemon (pinned to Core 31) that reads Intel CHA uncore TOR occupancy/inserts via `perf_event_open` (Little's Law) to measure real-time fast/slow tier latency and dynamically pace `promote_distance` and `demote_distance`.
+2. **Telemetry-Guided Adaptive Controller ([`baselines/tier-prefetch-mon/`](baselines/tier-prefetch-mon/README.md))**
+   - Lightweight userspace PMU daemon (pinned to Core 31) that samples Intel CHA uncore Table of Requests (TOR) demand-read counters (`TOR_OCCUPANCY`, `TOR_INSERTS`), monotonic elapsed time ($\Delta t$), and the active migration worker's unhalted core cycles (`CPU_CLK_UNHALTED.THREAD`) every 50 ms.
+   - Computes per-tier memory latency (Little's Law), fast-tier demand-read bandwidth, and cacheline copy interval ($T_{\text{int}}$) to dynamically tune `promote_distance`, `demote_distance` (with latency-cliff throttling and `d_dist = 0` on unsaturated ERMS THP demotion), and `demote_nt`.
 
 3. **Zero-Overhead Telemetry & Automated Regression Suite**
    - **Telemetry ([`workloads/scripts/tier_ts_mon.c`](workloads/scripts/tier_ts_mon.c), [`monitor_performance.sh`](workloads/scripts/monitor_performance.sh))**: Samples `/proc/vmstat`, `/proc/perfnomad`, uncore IMC/UPI DRAM traffic, and AutoNUMA core PMUs from a dedicated spare core (Core 28) on Node 1 with zero workload interference.
@@ -73,10 +72,10 @@ $$\text{memmap} = \texttt{memmap=}(48 - \text{Fast}_{\text{GiB}})\texttt{G!}\tex
 # -> memmap=43G!5G
 
 # Update GRUB automatically from benchmark + ratio (strips old memmap params, updates GRUB, reboots)
-sudo ./baselines/scripts/manage_kernels.sh memtis-prefetch update_grub --benchmark gapbs_pr_kron --ratio 1:8 --reboot
+sudo ./baselines/scripts/manage_kernels.sh memtis-MACE update_grub --benchmark gapbs_pr_kron --ratio 1:8 --reboot
 
 # Or pass an explicit memmap string directly
-sudo ./baselines/scripts/manage_kernels.sh memtis-prefetch update_grub --memmap "memmap=43G!5G" --reboot
+sudo ./baselines/scripts/manage_kernels.sh memtis-MACE update_grub --memmap "memmap=43G!5G" --reboot
 ```
 
 During automated regressions, [`regression/run_auto_regression.sh`](regression/run_auto_regression.sh) calls `resolve_memmap` for every step and only updates GRUB and reboots when the target kernel or `memmap` changes.
@@ -86,12 +85,12 @@ During automated regressions, [`regression/run_auto_regression.sh`](regression/r
 ## Repository Layout
 
 ```text
-LowTier/
+MACE/
 ├── bootenv                          # Environment setup (adds script dirs to $PATH)
-├── baselines/                       # 9 tiered-memory kernels (baseline + -prefetch) & manage_kernels.sh
+├── baselines/                       # 9 tiered-memory kernels (baseline + *-MACE) & manage_kernels.sh
 │   ├── README.md                    # Kernel matrix, build & GRUB management guide
 │   ├── scripts/manage_kernels.sh    # Automated clone, patch, build, install, GRUB & RSS/memmap tool
-│   ├── tier-prefetch-mon/           # Adaptive uncore-PMU prefetch distance pacing daemon
+│   ├── tier-prefetch-mon/           # MACE telemetry-guided adaptive controller daemon
 │   ├── autonuma/                    # Upstream Linux v7.3 AutoNUMA (+ tierinit)
 │   ├── memtis/                      # Memtis (Linux v5.15.19)
 │   ├── nomad/                       # Nomad (Linux v5.13-rc6)
@@ -133,8 +132,8 @@ sudo apt-get update && sudo apt-get install -y \
 ### 1. Initialize the Environment
 
 ```bash
-git clone <repository_url> LowTier
-cd LowTier
+git clone <repository_url> MACE
+cd MACE
 
 # Add baselines/scripts, workloads/scripts, and regression to $PATH
 source bootenv
@@ -144,21 +143,21 @@ source bootenv
 
 ---
 
-### 2. Build & Manage Baseline and Prefetch Kernels
+### 2. Build & Manage Baseline and MACE Kernels
 
-All 9 baselines ship both a vanilla baseline target and a `-prefetch` target. You do not need to clone Linux kernel trees manually; `manage_kernels.sh` automatically shallow-clones the required tag and invokes an `ubuntu:22.04` Docker container when older kernels (e.g., 5.13 / 5.15) are compiled on hosts with `gcc >= 12`.
+All 9 baselines ship both a vanilla baseline target and a `-MACE` target. You do not need to clone Linux kernel trees manually; `manage_kernels.sh` automatically shallow-clones the required tag and invokes an `ubuntu:22.04` Docker container when older kernels (e.g., 5.13 / 5.15) are compiled on hosts with `gcc >= 12`.
 
 ```bash
 # Compile only (no /boot or GRUB modification)
 sudo manage_kernels.sh memtis compile_only
-sudo manage_kernels.sh memtis-prefetch compile_only
-sudo manage_kernels.sh autonuma-prefetch compile_only
+sudo manage_kernels.sh memtis-MACE compile_only
+sudo manage_kernels.sh autonuma-MACE compile_only
 
 # Full build, install, and set GRUB default with dynamic RSS-based memmap
-sudo manage_kernels.sh pact-prefetch build --benchmark gapbs_pr_kron --ratio 1:8 --reboot
+sudo manage_kernels.sh pact-MACE build --benchmark gapbs_pr_kron --ratio 1:8 --reboot
 
 # Switch an already-installed kernel and memmap in GRUB
-sudo manage_kernels.sh autonuma-prefetch update_grub --memmap "memmap=43G!5G" --reboot
+sudo manage_kernels.sh autonuma-MACE update_grub --memmap "memmap=43G!5G" --reboot
 
 # Clean custom kernel entries and strip memmap/mem/numa/idle params from GRUB
 sudo manage_kernels.sh clean_grub
@@ -198,8 +197,8 @@ sudo run_workloads.sh gapbs_pr_kron
 sudo run_workloads.sh silo_tpcc
 sudo run_workloads.sh spec2026_820.cloverleaf_s
 
-# Run with explicit tier ratio, THP mode, and prefetch parameters
-sudo TIER_RATIO=1:8 THP_MODE=madvise PREFETCH_ADAPTIVE=1 PREFETCH_NAIVE=1 \
+# Run with explicit tier ratio, THP mode, and MACE parameters
+sudo TIER_RATIO=1:8 THP_MODE=madvise PREFETCH_ADAPTIVE=1 \
      PREFETCH_MIN_DISTANCE=0 PREFETCH_MAX_DISTANCE=6 PREFETCH_HINT=0 \
      run_workloads.sh gapbs_bc_kron
 ```

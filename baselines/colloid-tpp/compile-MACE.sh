@@ -1,17 +1,17 @@
 #!/bin/bash
 # ==============================================================================
-# Build script for Colloid-tpp-alto-prefetch baseline kernel:
-# Linux v6.3 + colloid-skx.patch + colloid-skx-alto.patch + colloid-tpp-alto-prefetch.patch
-# Location: ~/thienle/LowTier/baselines/colloid-tpp-alto/compile.sh
+# Build script for Colloid-TPP-MACE baseline kernel:
+# Linux v6.3 + colloid-skx.patch + colloid-tpp-MACE.patch
+# Location: ~/thienle/LowTier/baselines/colloid-tpp/compile-MACE.sh
 # ==============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
-COLLOID_DIR="${ROOT_DIR}/baselines/colloid-tpp-alto"
+COLLOID_DIR="${ROOT_DIR}/baselines/colloid-tpp"
 KERNEL_DIR="${COLLOID_DIR}/linux"
 LOGF="${COLLOID_DIR}/log"
-PATCHES=("${COLLOID_DIR}/colloid-skx.patch" "${COLLOID_DIR}/colloid-skx-alto.patch" "${COLLOID_DIR}/colloid-tpp-alto-prefetch.patch" "${COLLOID_DIR}/colloid-tpp-alto-mig-stats.patch")
+PATCHES=("${COLLOID_DIR}/colloid-skx.patch" "${COLLOID_DIR}/colloid-tpp-MACE.patch" "${COLLOID_DIR}/colloid-tpp-mig-stats.patch")
 UBUNTU_FIXES_CONFIG="${UBUNTU_FIXES_CONFIG:-${ROOT_DIR}/baselines/scripts/ubuntu_fixes.config}"
 
 [[ -d "$KERNEL_DIR" ]] || { echo "ERROR: kernel tree not found at $KERNEL_DIR"; exit 1; }
@@ -33,7 +33,7 @@ make clean
 # Remove host-built fixdep binary to avoid glibc compatibility issues
 rm -f tools/objtool/fixdep scripts/basic/fixdep
 
-# Apply Colloid, Alto, and prefetch patches
+# Apply Colloid and prefetch patches
 for p in "${PATCHES[@]}"; do
     echo "Applying $(basename "$p") ..."
     if git apply --reverse --check "$p" >/dev/null 2>&1; then
@@ -58,7 +58,7 @@ fi
 # Kernel Configuration Adjustments (scripts/config & merge_config.sh)
 # ------------------------------------------------------------------------------
 # 1. Kernel Naming & Certificate Key Fixes
-scripts/config --set-str CONFIG_LOCALVERSION "-Colloid-TPP-Alto-Prefetch"
+scripts/config --set-str CONFIG_LOCALVERSION "-Colloid-TPP-MACE"
 scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
 scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
 
@@ -85,7 +85,7 @@ make -j "$(nproc)" CC=gcc-11 HOSTCC=gcc-11 >> "$LOGF" 2>&1
 # ------------------------------------------------------------------------------
 # Build Out-of-Tree Modules (tierinit.ko, kswapdrst.ko, colloid-mon.ko)
 # ------------------------------------------------------------------------------
-echo "Building Colloid-Alto out-of-tree modules (tierinit.ko, kswapdrst.ko, colloid-mon.ko)..."
+echo "Building Colloid out-of-tree modules (tierinit.ko, kswapdrst.ko, colloid-mon.ko)..."
 make -C "$KERNEL_DIR" M="${COLLOID_DIR}/tierinit" modules >> "$LOGF" 2>&1 || true
 make -C "$KERNEL_DIR" M="${COLLOID_DIR}/kswapdrst" modules >> "$LOGF" 2>&1 || true
 make -C "$KERNEL_DIR" M="${COLLOID_DIR}/colloid-mon" modules >> "$LOGF" 2>&1 || true

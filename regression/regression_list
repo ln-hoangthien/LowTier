@@ -1,5 +1,5 @@
 # ==============================================================================
-# LowTier Multi-Kernel & Multi-Ratio Regression List
+# MACE Multi-Kernel & Multi-Ratio Regression List
 # ==============================================================================
 
 # Tier ratios (Fast:Slow relative to RSS)
@@ -15,7 +15,7 @@ TIER_RATIOS=(
 )
 
 # ==============================================================================
-# Prefetch Configuration (Evaluated for *-prefetch kernels)
+# Prefetch Configuration (Evaluated for *-MACE kernels)
 # ==============================================================================
 # 1. Prefetch distances (Lookahead distance: 0=No prefetch, 1..64 cache lines)
 # Format: [Promotion:Demotion] or p<prom>_d<dem> or single value (e.g. 4 is equivalent to 4:4)
@@ -28,7 +28,7 @@ PREFETCH_DISTANCES=(
 )
 
 # 2. Prefetch distance clamp limits (min_dist : max_dist)
-# Evaluated for *-prefetch kernels: clamp(dist, min, max)
+# Evaluated for *-MACE kernels: clamp(dist, min, max)
 # Format: [Min:Max] or min<min>_max<max> or max value (default min=1)
 # Default if commented out: min=1, max=10
 PREFETCH_BOUNDS=(
@@ -37,7 +37,7 @@ PREFETCH_BOUNDS=(
     # min0_max8
 )
 
-# 3. Prefetch distance adaptation mode (Evaluated for *-prefetch kernels)
+# 3. Prefetch distance adaptation mode (Evaluated for *-MACE kernels)
 # 0 = Static / Non-adaptive distance (fixed lookahead distance)
 # 1 = Adaptive distance enabled (scales distance dynamically based on Little's Law)
 # Uncomment / comment to select which condition(s) to evaluate:
@@ -46,7 +46,7 @@ PREFETCH_ADAPTIVE_MODES=(
     1    # Adaptive
 )
 
-# 4. Prefetch CPU Cache Hint (Evaluated for *-prefetch kernels)
+# 4. Prefetch CPU Cache Hint (Evaluated for *-MACE kernels)
 # 0 = NTA (Non-Temporal: L1/L2 bypass, minimize cache pollution)
 # 1 = L3 (Prefetch into Last Level Cache)
 # 2 = L2 (Prefetch into L2 Cache)
@@ -59,7 +59,7 @@ PREFETCH_HINTS=(
     # 3
 )
 
-# 5. Prefetch Engine Mode (Evaluated for *-prefetch kernels)
+# 5. Prefetch Engine Mode (Evaluated for *-MACE kernels)
 # 0 = Deep-tune migration prefetch (Two-wave pipelined copy + cross-folio lookahead)
 # 1 = Naive prefetch (Only prefetch 'distance' cachelines ahead)
 # Uncomment / comment to select which engine mode(s) to evaluate:
@@ -70,7 +70,7 @@ PREFETCH_NAIVE_MODES=(
 
 # ==============================================================================
 # Transparent Huge Pages (THP) Configuration
-# Evaluated for both prefetch and non-prefetch kernels
+# Evaluated for both MACE and baseline kernels
 # ==============================================================================
 # Supported THP modes:
 #   always  (1 / on)  : echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
@@ -211,21 +211,21 @@ BENCHMARKS=(
 # Baseline kernels to evaluate
 KERNELS=(
     memtis
-    memtis-prefetch
+    memtis-MACE
     pact
-    pact-prefetch
+    pact-MACE
     autonuma
-    autonuma-prefetch
+    autonuma-MACE
     nomad
-    nomad-prefetch
+    nomad-MACE
     # nomad-alto
-    # nomad-alto-prefetch
+    # nomad-alto-MACE
     hybridtier
-    hybridtier-prefetch
+    hybridtier-MACE
     colloid-tpp
-    colloid-tpp-prefetch
+    colloid-tpp-MACE
     # colloid-tpp-alto
-    # colloid-tpp-alto-prefetch
+    # colloid-tpp-alto-MACE
     tpp
-    tpp-prefetch
+    tpp-MACE
 )

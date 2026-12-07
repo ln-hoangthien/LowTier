@@ -1,22 +1,23 @@
-# Tier Prefetch Monitor Daemon (`tier-prefetch-mon`)
+# MACE Telemetry Controller Daemon (`tier-prefetch-mon`)
 
-A lightweight, non-intrusive userspace PMU daemon (pinned to Core 31 by `setup_kernel.sh`) that monitors fast/slow tier memory access latency via Little's Law ($W = \frac{\Delta\text{TOR\_OCCUPANCY}}{\Delta\text{TOR\_INSERTS}}$) and dynamically paces lookahead prefetch distances across all `*-prefetch` kernel baselines (**AutoNUMA**, **Memtis**, **Nomad**, **Nomad-Alto**, **TPP**, **Colloid-TPP**, **Colloid-TPP-Alto**, **HybridTier**; **PACT-prefetch** links `mig_cha_mon.c` and `mig_telemetry.c` directly into the PACT daemon).
+The userspace control plane for **MACE: A Telemetry-Guided Adaptive Copy Engine for Tiered Memory Systems**. This lightweight, non-intrusive PMU daemon (pinned to Core 31 by `setup_kernel.sh`) monitors per-tier memory latency (Little's Law: $W = \frac{\Delta\text{TOR\_OCCUPANCY}}{\Delta\text{TOR\_INSERTS}} / f_{\text{uncore}}$), fast-tier demand-read bandwidth ($\text{BW} = \frac{\Delta\text{TOR\_INSERTS} \times 64\text{ B}}{\Delta t}$), and migration-worker copy interval ($T_{\text{int}}$) to dynamically tune prefetch lookahead distances and THP demotion store mode across all `*-MACE` kernel baselines (**AutoNUMA**, **Memtis**, **Nomad**, **Nomad-Alto**, **TPP**, **Colloid-TPP**, **Colloid-TPP-Alto**, **HybridTier**; **PACT-MACE** links `mig_cha_mon.c` and `mig_telemetry.c` directly into the PACT daemon).
 
 ---
 
 ## Key Features
 
-1. **Uncore PMU Discovery via `perf_event_open` (`mig_cha_mon.c`)**:
-   - Discovers Intel Caching and Home Agent (CHA) devices (`/sys/bus/event_source/devices/uncore_cha_*`).
-   - Programs Table of Requests (TOR) hardware counters for local DRAM (fast tier) and remote/CXL memory (slow tier) without MSR hacks or kernel modules.
+1. **Uncore CHA PMU Discovery via `perf_event_open` (`mig_cha_mon.c`)**:
+   - Discovers Intel Caching and Home Agent (CHA) devices (`/sys/devices/uncore_cha_*`).
+   - Programs Table of Requests (TOR) demand-read counters (`TOR_OCCUPANCY`, `TOR_INSERTS`) filtered to local DRAM (`DRD_LOC`, fast tier) and remote/CXL memory (`DRD_REM`, slow tier) without MSR hacks or kernel modules.
 
-2. **Little's Law Latency & Adaptive Distance Pacing (`mig_telemetry.c`)**:
-   - Computes real-time tier latencies ($L_{\text{slow}}$, $L_{\text{fast}}$) and migration worker copy interval ($T_{\text{int}}$) by tracking the active migration kthread (`async_promote`, `kmigraterd`, `kswapd*`, `knuma_migrated`) against `/proc/vmstat` and `/proc/perfnomad`.
-   - Computes lookahead distance: $\text{dist} = \text{clamp}\left(\frac{\text{latency}}{T_{\text{int}}} + 0.5,\ \text{min},\ \text{max}\right)$ with dual-alpha EMA smoothing.
+2. **Little's Law Distance Pacing & Store-Mode Selection (`mig_telemetry.c`)**:
+   - Samples real-time tier latencies ($L_{\text{slow}}$, $L_{\text{fast}}$), demand-read bandwidth, and migration-worker cacheline copy interval ($T_{\text{int}}$) by attaching `CPU_CLK_UNHALTED.THREAD` to a single dedicated migration worker (`async_promote`, `kmigraterd1`, `kswapd0`, `knuma_migrated`) matched against `/proc/vmstat` or `/proc/perfnomad`.
+   - Computes lookahead distances ($\text{dist} = \text{clamp}(L / T_{\text{int}},\ \text{min},\ \text{max})$) with dual-alpha EMA smoothing and MLC-calibrated latency-cliff throttling (`440 ns` fast / `940 ns` slow).
+   - Dynamically toggles 2 MB THP demotion between temporal ERMS (`demote_nt = 0`, forcing `d_dist = 0` to skip SWPF on unsaturated demotions) and AVX-512 NT stores (`demote_nt = 1`) with hysteresis on fast-tier saturation (`BW_fast > 64 GB/s` or `L_fast > 440 ns`).
 
 3. **Direct Kernel Sysfs Integration**:
-   - Writes updated distances to `/sys/kernel/mm/page_prefetch/promote_distance` and `/sys/kernel/mm/page_prefetch/demote_distance`.
-   - Respects `/sys/kernel/mm/page_prefetch/{enabled,adaptive,min_distance,max_distance}` dynamically at runtime.
+   - Writes updated controls to `/sys/kernel/mm/page_prefetch/{promote_distance,demote_distance,demote_nt}`.
+   - Respects `/sys/kernel/mm/page_prefetch/{adaptive,min_distance,max_distance}` dynamically at runtime.
 
 ---
 

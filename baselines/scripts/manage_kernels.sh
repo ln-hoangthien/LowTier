@@ -17,12 +17,12 @@ ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 BASELINES_DIR="${ROOT_DIR}/baselines"
 
 BASELINE_TARGETS=(
-    autonuma autonuma-prefetch
-    memtis memtis-prefetch
-    nomad nomad-prefetch nomad-noinline nomad-alto nomad-alto-prefetch nomad-alto-noinline
-    tpp tpp-prefetch colloid-tpp colloid-tpp-alto colloid-tpp-prefetch colloid-tpp-alto-prefetch
-    pact pact-prefetch
-    hybridtier hybridtier-prefetch
+    autonuma autonuma-MACE
+    memtis memtis-MACE
+    nomad nomad-MACE nomad-noinline nomad-alto nomad-alto-MACE nomad-alto-noinline
+    tpp tpp-MACE colloid-tpp colloid-tpp-alto colloid-tpp-MACE colloid-tpp-alto-MACE
+    pact pact-MACE
+    hybridtier hybridtier-MACE
 )
 
 source "${ROOT_DIR}/workloads/scripts/common.sh"
@@ -34,25 +34,25 @@ source "${ROOT_DIR}/workloads/scripts/common.sh"
 get_kernel_meta() {
     case "$1" in
         autonuma)                  echo "${BASELINES_DIR}/autonuma/linux|7.3.0-AutoNUMA|AutoNUMA" ;;
-        autonuma-prefetch)         echo "${BASELINES_DIR}/autonuma/linux|7.3.0-AutoNUMA-Prefetch|AutoNUMA-Prefetch" ;;
+        autonuma-MACE)         echo "${BASELINES_DIR}/autonuma/linux|7.3.0-AutoNUMA-MACE|AutoNUMA-MACE" ;;
         memtis)                    echo "${BASELINES_DIR}/memtis/linux|5.15.19-htmm-Memtis|Memtis" ;;
-        memtis-prefetch)           echo "${BASELINES_DIR}/memtis/linux|5.15.19-htmm-Memtis-Prefetch|Memtis-Prefetch" ;;
+        memtis-MACE)           echo "${BASELINES_DIR}/memtis/linux|5.15.19-htmm-Memtis-MACE|Memtis-MACE" ;;
         nomad)                     echo "${BASELINES_DIR}/nomad/linux|5.13.0-rc6-Nomad|Nomad" ;;
-        nomad-prefetch)            echo "${BASELINES_DIR}/nomad/linux|5.13.0-rc6-Nomad-Prefetch|Nomad-Prefetch" ;;
+        nomad-MACE)            echo "${BASELINES_DIR}/nomad/linux|5.13.0-rc6-Nomad-MACE|Nomad-MACE" ;;
         nomad-noinline)            echo "${BASELINES_DIR}/nomad-noinline/linux|5.13.0-rc6-Nomad-Noinline|Nomad-Noinline" ;;
         nomad-alto)                echo "${BASELINES_DIR}/nomad-alto/linux|5.13.0-rc6-Nomad-Alto|Nomad-Alto" ;;
-        nomad-alto-prefetch)       echo "${BASELINES_DIR}/nomad-alto/linux|5.13.0-rc6-Nomad-Alto-Prefetch|Nomad-Alto-Prefetch" ;;
+        nomad-alto-MACE)       echo "${BASELINES_DIR}/nomad-alto/linux|5.13.0-rc6-Nomad-Alto-MACE|Nomad-Alto-MACE" ;;
         nomad-alto-noinline)       echo "${BASELINES_DIR}/nomad-alto-noinline/linux|5.13.0-rc6-Nomad-Alto-Noinline|Nomad-Alto-Noinline" ;;
         tpp)                       echo "${BASELINES_DIR}/tpp/linux|5.15.0-TPP|TPP" ;;
-        tpp-prefetch)              echo "${BASELINES_DIR}/tpp/linux|5.15.0-TPP-Prefetch|TPP-Prefetch" ;;
+        tpp-MACE)              echo "${BASELINES_DIR}/tpp/linux|5.15.0-TPP-MACE|TPP-MACE" ;;
         colloid-tpp)               echo "${BASELINES_DIR}/colloid-tpp/linux|6.3.0-Colloid-TPP|Colloid-TPP" ;;
         colloid-tpp-alto)          echo "${BASELINES_DIR}/colloid-tpp-alto/linux|6.3.0-Colloid-TPP-Alto|Colloid-TPP-Alto" ;;
-        colloid-tpp-prefetch)      echo "${BASELINES_DIR}/colloid-tpp/linux|6.3.0-Colloid-TPP-Prefetch|Colloid-TPP-Prefetch" ;;
-        colloid-tpp-alto-prefetch) echo "${BASELINES_DIR}/colloid-tpp-alto/linux|6.3.0-Colloid-TPP-Alto-Prefetch|Colloid-TPP-Alto-Prefetch" ;;
+        colloid-tpp-MACE)      echo "${BASELINES_DIR}/colloid-tpp/linux|6.3.0-Colloid-TPP-MACE|Colloid-TPP-MACE" ;;
+        colloid-tpp-alto-MACE) echo "${BASELINES_DIR}/colloid-tpp-alto/linux|6.3.0-Colloid-TPP-Alto-MACE|Colloid-TPP-Alto-MACE" ;;
         pact)                      echo "${BASELINES_DIR}/pact/linux|6.3.0-PACT|PACT" ;;
-        pact-prefetch)             echo "${BASELINES_DIR}/pact/linux|6.3.0-PACT-Prefetch|PACT-Prefetch" ;;
+        pact-MACE)             echo "${BASELINES_DIR}/pact/linux|6.3.0-PACT-MACE|PACT-MACE" ;;
         hybridtier)                echo "${BASELINES_DIR}/hybridtier/linux|6.2.0-hybridtier|HybridTier" ;;
-        hybridtier-prefetch)       echo "${BASELINES_DIR}/hybridtier/linux|6.2.0-Hybridtier-Prefetch|HybridTier-Prefetch" ;;
+        hybridtier-MACE)       echo "${BASELINES_DIR}/hybridtier/linux|6.2.0-Hybridtier-MACE|HybridTier-MACE" ;;
         generic)                   echo "/boot|generic|Generic" ;;
         *)                         echo "" ;;
     esac
@@ -152,13 +152,13 @@ Actions:
   clean / purge   Uninstall specified kernel target (or all) from /boot & /lib/modules, remove source tree, and update GRUB
 
 Targets:
-  autonuma, autonuma-prefetch
-  memtis, memtis-prefetch
-  nomad, nomad-prefetch, nomad-noinline, nomad-alto, nomad-alto-prefetch, nomad-alto-noinline
-  tpp, tpp-prefetch
-  colloid-tpp, colloid-tpp-prefetch, colloid-tpp-alto, colloid-tpp-alto-prefetch
-  pact, pact-prefetch, pact-prefetch-batch
-  hybridtier, hybridtier-prefetch
+  autonuma, autonuma-MACE
+  memtis, memtis-MACE
+  nomad, nomad-MACE, nomad-noinline, nomad-alto, nomad-alto-MACE, nomad-alto-noinline
+  tpp, tpp-MACE
+  colloid-tpp, colloid-tpp-MACE, colloid-tpp-alto, colloid-tpp-alto-MACE
+  pact, pact-MACE
+  hybridtier, hybridtier-MACE
   generic, all
 
 Options:
@@ -337,7 +337,7 @@ compile_target() {
     local dir="${kdir%/linux}"
 
     local script_name="compile.sh"
-    [[ "$target" == *prefetch* ]] && script_name="compile-prefetch.sh"
+    [[ "${target,,}" == *-mace* ]] && script_name="compile-MACE.sh"
 
     echo -e "\n${BLUE}====================================================${NC}"
     echo -e "${BLUE} Compiling ${name} Kernel ${NC}"

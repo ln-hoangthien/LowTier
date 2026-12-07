@@ -85,10 +85,10 @@ enable_hang_auto_reboot() {
 }
 
 # ------------------------------------------------------------------------------
-# Check if kernel name contains prefetch support
+# Check if kernel name contains MACE (or legacy prefetch) support
 # ------------------------------------------------------------------------------
 is_prefetch_kernel() {
-    [[ "${1,,}" =~ prefetch ]]
+    [[ "${1,,}" =~ (mace|prefetch) ]]
 }
 
 # ------------------------------------------------------------------------------
@@ -317,7 +317,7 @@ print_regression_config() {
     if [ "$has_prefetch" == "1" ]; then
         echo -e " Prefetch Engines   : ${PREFETCH_NAIVE_MODES[*]} (0=Deep-tune, 1=Naive)"
         echo -e " Prefetch Hints     : ${PREFETCH_HINTS[*]} (0=NTA, 1=L3, 2=L2, 3=L1)"
-        echo -e " Prefetch Modes     : ${PREFETCH_ADAPTIVE_MODES[*]} (for *-prefetch: 0=Static, 1=Adaptive)"
+        echo -e " Prefetch Modes     : ${PREFETCH_ADAPTIVE_MODES[*]} (for *-MACE: 0=Static, 1=Adaptive)"
         if [[ " ${PREFETCH_ADAPTIVE_MODES[*]} " =~ [[:space:]]0[[:space:]] ]]; then
             if [ ${#PREFETCH_DISTANCES[@]} -gt 0 ]; then
                 echo -e " Prefetch Distances : ${PREFETCH_DISTANCES[*]} (for Static mode)"
